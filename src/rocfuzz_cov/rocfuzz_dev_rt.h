@@ -122,12 +122,14 @@ void __sanitizer_cov_trace_pc_guard(uint32_t *guard) {
 /* Host side: hand this translation unit's map to rocfuzz_host_rt. Only
    records a pointer. No HIP call may run here, because constructors run
    before AFL's forkserver forks. */
-extern "C" void rocfuzz_register_map(const void *map_symbol);
+extern "C" void rocfuzz_register_map(const void *map_symbol, const void *prev_symbol,
+                                     size_t prev_size);
 extern "C" void rocfuzz_register_bb_profile(const void *warps_symbol,
                                             const void *lanes_symbol);
 __attribute__((constructor, no_sanitize("coverage")))
 static void rocfuzz_register_this_tu(void) {
-  rocfuzz_register_map((const void *)&__rocfuzz_cov_map);
+  rocfuzz_register_map((const void *)&__rocfuzz_cov_map, (const void *)&__rocfuzz_prev,
+                       sizeof(__rocfuzz_prev));
 #ifdef ROCFUZZ_PROFILE_BB
   rocfuzz_register_bb_profile((const void *)&__rocfuzz_bb_warps,
                               (const void *)&__rocfuzz_bb_lanes);

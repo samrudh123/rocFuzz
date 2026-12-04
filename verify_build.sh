@@ -63,7 +63,7 @@ done
 
 echo "BASELINE_OK selects=0..8"
 
-echo "=== Building host-instrumented sample applications ==="
+echo "=== Building host-instrumented sample application ==="
 # cuFuzz uses `nvcc --compiler-bindir afl-clang-fast++`. hipcc is clang 23 and
 # cannot load AFL++'s LLVM 20 plugins, so instrument host code with clang's own
 # trace-pc-guard (AFL++'s "LLVM native" mode), take the __AFL_* macros from a
@@ -73,23 +73,19 @@ echo "=== Building host-instrumented sample applications ==="
 HOST_COV="-Xarch_host -fsanitize-coverage=trace-pc-guard -include $ROOT/src/rocfuzz_cc/afl_macros.h"
 AFL_RT="$AFL_COMPILER_RT -ldl -Wl,--dynamic-list=$AFL_DIR/dynamic_list.txt"
 
-# sampleApp-hostcov is the control for the device-coverage oracle. The
-# persistent binary stays host-only until Step 4 merges device coverage per
-# loop iteration.
-for app in sampleApp:sampleApp-hostcov sampleApp_persistent:sampleApp_persistent; do
-    src=${app%%:*}
-    out=${app#*:}
-    hipcc "$src.hip" -O2 --offload-arch="$GPU_ARCH" $HOST_COV -c -o "oracle_out/$out.o"
-    hipcc "oracle_out/$out.o" -O2 --offload-arch="$GPU_ARCH" $AFL_RT -o "$out.out"
-done
+# sampleApp-hostcov is the control for the device-coverage oracle.
+hipcc sampleApp.hip -O2 --offload-arch="$GPU_ARCH" $HOST_COV -c -o oracle_out/sampleApp-hostcov.o
+hipcc oracle_out/sampleApp-hostcov.o -O2 --offload-arch="$GPU_ARCH" $AFL_RT -o sampleApp-hostcov.out
 
-echo "=== Building device-instrumented sample application ==="
+echo "=== Building device-instrumented sample applications ==="
 # cuFuzz gets device coverage by AFL_PRELOAD-ing its NVBit tool; rocFuzz
 # compiles it in. -Xclang passes trace-pc-guard to the host and device
 # compiles alike, rocfuzz_dev_rt.h supplies the device callbacks (edge hash,
 # one map update per wavefront), and
-# rocfuzz_host_rt.o merges the device map into AFL's just before HIP unloads
-# the code object (hence the --wrap).
+# rocfuzz_host_rt.o merges the device map into AFL's: just before HIP unloads
+# the code object, or at each persistent iteration's end notification. The two
+# --wraps give it those hooks; the hipLaunchKernel one also serializes launches
+# (cuFuzz SERIALIZE_GRIDS).
 DEV_COV="-Xclang -fsanitize-coverage-type=3 -Xclang -fsanitize-coverage-trace-pc-guard"
 # The coverage calls are inserted after the AMDGPU attributor has dropped
 # kernel inputs the kernel doesn't use (block/thread ids y and z, the implicit
@@ -98,12 +94,15 @@ DEV_COV="-Xclang -fsanitize-coverage-type=3 -Xclang -fsanitize-coverage-trace-pc
 DEV_COV="$DEV_COV -mllvm -amdgpu-attributor-enable=0"
 DEV_COV="$DEV_COV -include $ROOT/src/rocfuzz_cc/afl_macros.h -include $ROOT/src/rocfuzz_cov/rocfuzz_dev_rt.h"
 
-# Per-file salt for the device block ids (see rocfuzz_dev_rt.h).
-SALT=$(printf '%s' sampleApp.hip | cksum | cut -d' ' -f1)
-hipcc sampleApp.hip -O2 --offload-arch="$GPU_ARCH" $DEV_COV -DROCFUZZ_TU_SALT="${SALT}u" \
-    -c -o oracle_out/sampleApp.o
-hipcc oracle_out/sampleApp.o -O2 --offload-arch="$GPU_ARCH" "$ROCFUZZ_HOST_RT" $AFL_RT \
-    -Wl,--wrap=__hipUnregisterFatBinary -o sampleApp.out
+ROCFUZZ_LINK="$ROCFUZZ_HOST_RT $AFL_RT -Wl,--wrap=__hipUnregisterFatBinary -Wl,--wrap=hipLaunchKernel"
+
+for app in sampleApp sampleApp_persistent; do
+    # Per-file salt for the device block ids (see rocfuzz_dev_rt.h).
+    SALT=$(printf '%s' "$app.hip" | cksum | cut -d' ' -f1)
+    hipcc "$app.hip" -O2 --offload-arch="$GPU_ARCH" $DEV_COV -DROCFUZZ_TU_SALT="${SALT}u" \
+        -c -o "oracle_out/$app.o"
+    hipcc "oracle_out/$app.o" -O2 --offload-arch="$GPU_ARCH" $ROCFUZZ_LINK -o "$app.out"
+done
 
 export AFL_SKIP_CPUFREQ=1 AFL_NO_AFFINITY=1 CUFUZZ_MAP_SIZE=65536
 # Same timeout as cuFuzz; HIP start-up takes about 0.1 s here.
@@ -201,8 +200,29 @@ if [ -z "$EXECS" ] || [ "$EXECS" -lt 1 ]; then
     exit 1
 fi
 
-echo "=== Running AFL++ for 200 executions (persistent mode, host coverage only) ==="
-if ! "$AFL_FUZZ" -x sample.dict -i in/ -o oracle_out/persistent_out \
+echo "=== Persistent-mode oracle (one iteration outside AFL) ==="
+# Outside AFL, __AFL_LOOP runs once and the input comes from stdin. The
+# notification kernels must reset and then merge the device map.
+if ! printf '3' | COV_PERSISTENT=1 TOOL_VERBOSE=1 ./sampleApp_persistent.out \
+        > oracle_out/persistent_dev3.log 2>&1; then
+    echo "ERROR: sampleApp_persistent.out failed; see targets/sampleApp/oracle_out/persistent_dev3.log" >&2
+    exit 1
+fi
+for msg in "notification(1234)" "notification(5678)"; do
+    if ! grep -qF "ROCFUZZ_COV: $msg" oracle_out/persistent_dev3.log; then
+        echo "ERROR: no '$msg' in persistent_dev3.log (launch hook not active?)" >&2
+        exit 1
+    fi
+done
+P_DEV_BYTES=$(sed -n 's/.*device_cov_quan: bytes_set_in_map: \([0-9][0-9]*\).*/\1/p' oracle_out/persistent_dev3.log | tail -n 1)
+if [ -z "$P_DEV_BYTES" ] || [ "$P_DEV_BYTES" -lt 1 ]; then
+    echo "ERROR: no device coverage merged at the end of the persistent iteration" >&2
+    exit 1
+fi
+echo "PERSISTENT_DEV_OK device_bytes=$P_DEV_BYTES"
+
+echo "=== Running AFL++ for 200 executions (persistent mode, host + device coverage) ==="
+if ! COV_PERSISTENT=1 "$AFL_FUZZ" -x sample.dict -i in/ -o oracle_out/persistent_out \
         -t 1000000 -E 200 ./sampleApp_persistent.out @@ > oracle_out/afl_persistent.log 2>&1; then
     echo "ERROR: afl-fuzz failed; see targets/sampleApp/oracle_out/afl_persistent.log" >&2
     tail -n 30 oracle_out/afl_persistent.log >&2
@@ -220,9 +240,16 @@ if [ -z "$P_EXECS" ] || [ "$P_EXECS" -lt 1 ]; then
     exit 1
 fi
 
+# Host code alone gives HOST_TUPLES edges; more means device edges reached AFL.
+P_EDGES=$(afl_stat oracle_out/persistent_out edges_found)
+if [ -z "$P_EDGES" ] || [ "$P_EDGES" -le "$HOST_TUPLES" ]; then
+    echo "ERROR: persistent run found ${P_EDGES:-no} edges, no more than host coverage ($HOST_TUPLES)" >&2
+    exit 1
+fi
+
 echo ""
 echo "=== Verification Complete ==="
 echo "FUZZ_OK execs=$EXECS execs_per_sec=$(afl_stat out execs_per_sec)" \
      "stability=$(afl_stat out stability) corpus=$(afl_stat out corpus_count)"
 echo "PERSISTENT_OK execs=$P_EXECS execs_per_sec=$(afl_stat oracle_out/persistent_out execs_per_sec)" \
-     "stability=$(afl_stat oracle_out/persistent_out stability)"
+     "stability=$(afl_stat oracle_out/persistent_out stability) edges=$P_EDGES"

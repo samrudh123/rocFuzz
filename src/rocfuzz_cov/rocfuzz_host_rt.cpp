@@ -44,17 +44,32 @@
    the same segment itself with shmat(__AFL_SHM_ID) (cufuzz_cov.cu:150-155). */
 extern "C" uint8_t *__afl_area_ptr;
 
-/* One device map per instrumented translation unit. */
-static const void *maps[MAX_MAPS];
+/* One device map and prev array per instrumented translation unit. */
+static const void *maps[MAX_MAPS], *prevs[MAX_MAPS];
+static size_t prev_bytes[MAX_MAPS];
 static int n_maps;
 
-extern "C" void rocfuzz_register_map(const void *map_symbol) {
+extern "C" void rocfuzz_register_map(const void *map_symbol, const void *prev_symbol,
+                                     size_t prev_size) {
   if (n_maps < MAX_MAPS) {
-    maps[n_maps++] = map_symbol;
+    maps[n_maps] = map_symbol;
+    prevs[n_maps] = prev_symbol;
+    prev_bytes[n_maps++] = prev_size;
   } else {
     fprintf(stderr, "ROCFUZZ_COV: more than %d instrumented translation units; "
                     "ignoring the rest\n", MAX_MAPS);
   }
+}
+
+/* cuFuzz's tool options (cufuzz_cov.cu:136-140), read on first use. */
+static int env_int(const char *name, int dflt) {
+  const char *v = getenv(name);
+  return v ? atoi(v) : dflt;
+}
+static int cov_persistent(void) {
+  static int v = -1;
+  if (v < 0) v = env_int("COV_PERSISTENT", 0);
+  return v;
 }
 
 /* Per-block counters from translation units built with -DROCFUZZ_PROFILE_BB
@@ -77,9 +92,11 @@ extern "C" void rocfuzz_register_bb_profile(const void *warps_symbol,
    enough. */
 static int afl_map_big_enough(void) {
   const char *forced = getenv("CUFUZZ_MAP_SIZE");
+  static int warned;
   if (!getenv("__AFL_SHM_ID") || (forced && atoi(forced) >= MAP_SIZE)) return 1;
-  fprintf(stderr, "ROCFUZZ_COV: running under AFL without CUFUZZ_MAP_SIZE>=%d; "
-                  "device coverage dropped\n", MAP_SIZE);
+  if (!warned++)  /* called twice per iteration in persistent mode */
+    fprintf(stderr, "ROCFUZZ_COV: running under AFL without CUFUZZ_MAP_SIZE>=%d; "
+                    "device coverage dropped\n", MAP_SIZE);
   return 0;
 }
 
@@ -179,6 +196,7 @@ static void merge_device_coverage(void) {
   const char *v = getenv("TOOL_VERBOSE");
   int verbose = v && atoi(v);
 
+  memset(exec_cov_bb, 0, sizeof(exec_cov_bb));  /* runs once per iteration in persistent mode */
   for (int m = 0; m < n_maps; m++) {
     hipError_t err = hipMemcpyFromSymbol(tu_map, maps[m], sizeof(tu_map));
     if (err != hipSuccess) {
@@ -203,6 +221,81 @@ static void merge_device_coverage(void) {
   merge_coverage_byte_quant((void *)__afl_area_ptr, (void *)exec_cov_bb_quantized,
                             (void *)merged_cov);
   memcpy(__afl_area_ptr, merged_cov, MAP_SIZE);
+}
+
+/* Zero every translation unit's device map and prev array. cuFuzz clears
+   prev at the start of an iteration (reset_prev_cov_bb) and the map at the
+   end; clearing both at the start also drops kernels that ran before the
+   first iteration. */
+static void clear_device_state(void) {
+  void *p;
+  for (int m = 0; m < n_maps; m++) {
+    if (hipGetSymbolAddress(&p, maps[m]) == hipSuccess)
+      (void)hipMemset(p, 0, MAP_SIZE * sizeof(uint32_t));
+    if (hipGetSymbolAddress(&p, prevs[m]) == hipSuccess)
+      (void)hipMemset(p, 0, prev_bytes[m]);
+  }
+}
+
+#define MAGIC_VALUE_START 1234 /* cuFuzz cufuzz_cov.cu:54-55 */
+#define MAGIC_VALUE_END   5678
+
+/* Linked with -Wl,--wrap=hipLaunchKernel, which every <<<>>> and
+   hipLaunchKernelGGL launch calls. Launches through hipModuleLaunchKernel,
+   hipExtLaunchKernel or the cooperative APIs bypass it. cuFuzz:
+   nvbit_at_cuda_event (cufuzz_cov.cu:339-445). */
+extern "C" hipError_t __real_hipLaunchKernel(const void *f, dim3 grid, dim3 block,
+                                             void **args, size_t shmem, hipStream_t stream);
+extern "C" hipError_t __wrap_hipLaunchKernel(const void *f, dim3 grid, dim3 block,
+                                             void **args, size_t shmem, hipStream_t stream) {
+  int start = 0;
+  if (grid.x == 1 && grid.y == 1 && grid.z == 1 && block.x == 1 && block.y == 1 &&
+      block.z == 1 && args) {
+    const char *name = hipKernelNameRefByPtr(f, stream);
+    if (name && strcmp(name, "_Z26cufuzz_notification_kerneli") == 0) {
+      const uint32_t magic = *(const uint32_t *)args[0];
+      const char *v = getenv("TOOL_VERBOSE");
+      if (!cov_persistent()) {
+        static int warned;
+        if (!warned++)
+          fprintf(stderr, "ROCFUZZ_COV: notification kernel launched without "
+                          "COV_PERSISTENT=1; device coverage is merged only at exit\n");
+      } else if (magic == MAGIC_VALUE_START) {
+        if (v && atoi(v))
+          printf("ROCFUZZ_COV: notification(1234) - starting persistent loop iteration\n");
+        start = 1;
+      } else if (magic == MAGIC_VALUE_END) {
+        if (v && atoi(v))
+          printf("ROCFUZZ_COV: notification(5678) - ending persistent loop iteration\n");
+        (void)hipDeviceSynchronize();
+        merge_device_coverage();
+      }
+    }
+  }
+  hipError_t err = __real_hipLaunchKernel(f, grid, block, args, shmem, stream);
+  /* Reset only after the start kernel itself has run: it is instrumented
+     like any other kernel (NVBit skips it), and its block would otherwise
+     land in the map and in thread 0's prev. */
+  if (start) {
+    (void)hipDeviceSynchronize();
+    /* AFL already clears the map in __AFL_LOOP, but this second clear (as in
+       cuFuzz, cufuzz_cov.cu:367) is what keeps persistent mode stable. clang
+       rotates `while (__AFL_LOOP(n))`: iteration 1 enters the body from the
+       first __AFL_LOOP call, later ones from the second, through a block whose
+       guard fires after AFL's clear. Without this, iteration 1's host map
+       lacks that edge and afl-fuzz reports 87.5% stability on sampleApp. */
+    if (afl_map_big_enough()) {
+      memset(__afl_area_ptr, 0, MAP_SIZE);
+      __afl_area_ptr[0] = 1;
+    }
+    clear_device_state();
+  }
+  /* cuFuzz SERIALIZE_GRIDS (default 1): one kernel at a time, so two kernels
+     never race on the same thread's prev slot. */
+  static int serialize = -1;
+  if (serialize < 0) serialize = env_int("SERIALIZE_GRIDS", 1);
+  if (serialize) (void)hipDeviceSynchronize();
+  return err;
 }
 
 /* Prints the per-block counters, one line per block that ran:
@@ -231,7 +324,7 @@ extern "C" void __wrap___hipUnregisterFatBinary(void **modules) {
   static int done;
   if (!done) {
     done = 1;
-    merge_device_coverage();
+    if (!cov_persistent()) merge_device_coverage();  /* cufuzz_cov.cu:507 */
     dump_bb_profile();
   }
   __real___hipUnregisterFatBinary(modules);
