@@ -86,10 +86,16 @@ done
 echo "=== Building device-instrumented sample application ==="
 # cuFuzz gets device coverage by AFL_PRELOAD-ing its NVBit tool; rocFuzz
 # compiles it in. -Xclang passes trace-pc-guard to the host and device
-# compiles alike, rocfuzz_dev_rt.h supplies the device callbacks, and
+# compiles alike, rocfuzz_dev_rt.h supplies the device callbacks (edge hash,
+# one map update per wavefront), and
 # rocfuzz_host_rt.o merges the device map into AFL's just before HIP unloads
 # the code object (hence the --wrap).
 DEV_COV="-Xclang -fsanitize-coverage-type=3 -Xclang -fsanitize-coverage-trace-pc-guard"
+# The coverage calls are inserted after the AMDGPU attributor has dropped
+# kernel inputs the kernel doesn't use (block/thread ids y and z, the implicit
+# argument pointer). The callback reads them to build the thread id, so keep
+# them all.
+DEV_COV="$DEV_COV -mllvm -amdgpu-attributor-enable=0"
 DEV_COV="$DEV_COV -include $ROOT/src/rocfuzz_cc/afl_macros.h -include $ROOT/src/rocfuzz_cov/rocfuzz_dev_rt.h"
 
 # Per-file salt for the device block ids (see rocfuzz_dev_rt.h).
@@ -152,6 +158,15 @@ if [ -z "$DEV_BYTES" ] || [ "$DEV_BYTES" -lt 1 ]; then
     exit 1
 fi
 
+# Only the first active lane of each wavefront updates the map (cuFuzz's
+# leader election). sampleApp runs 1024 threads, so counting lanes would give
+# 1024 on the entry edge; counting wavefronts gives 32 (wave32) or 16 (wave64).
+MAX_COUNT=$(sed -n 's/.*ROCFUZZ_COV: slot [0-9]* count \([0-9][0-9]*\).*/\1/p' oracle_out/device_dev3.log | sort -n | tail -n 1)
+if [ -z "$MAX_COUNT" ] || [ "$MAX_COUNT" -gt 64 ]; then
+    echo "ERROR: largest device slot count is ${MAX_COUNT:-unset}; lanes are being counted, not wavefronts" >&2
+    exit 1
+fi
+
 if cmp -s oracle_out/map.host3 oracle_out/map.dev3; then
     echo "ERROR: device-instrumented map is identical to the host-only control (device coverage did not land)" >&2
     exit 1
@@ -168,7 +183,7 @@ if ! cmp -s oracle_out/map.dev3 oracle_out/map.dev3b; then
 fi
 
 DEV_TUPLES=$(grep -c ':' oracle_out/map.dev3 || true)
-echo "DEVICE_COV_OK device_bytes=$DEV_BYTES host_tuples=$HOST_TUPLES total_tuples=$DEV_TUPLES"
+echo "DEVICE_COV_OK device_bytes=$DEV_BYTES max_wave_count=$MAX_COUNT host_tuples=$HOST_TUPLES total_tuples=$DEV_TUPLES"
 
 export AFL_NO_UI=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1
 

@@ -13,12 +13,15 @@ What differs from the NVBit tables, by design:
 - Blocks are compiler (LLVM IR) blocks, not machine-code blocks, so their number
   and order differ from NVBit's. Each row carries the source line instead of a
   SASS offset; pair rows with NVBit's by source line.
-- Counts are per thread (lane). Warp counts arrive with rocFuzz Step 3; on a
-  wave32 GPU such as gfx1200 they are directly comparable with NVIDIA warps.
+- Warp counts are wavefront counts. On a wave32 GPU such as gfx1200 they are
+  directly comparable with NVIDIA warps; thread counts are active lanes.
 - Instruction and opcode counts are IR operations, not machine instructions.
 - Counts are summed over all launches in the run; NVBit's basic-block table
   does the same, its kernel table does not.
 - comparisons.csv and memory.csv come with rocFuzz Steps 7 and 6.
+
+Extra table with no NVBit counterpart: edges.csv names the edge behind each
+coverage-map slot, for debugging the edge hash.
 """
 
 import argparse
@@ -34,7 +37,7 @@ from collections import Counter, defaultdict
 
 ROCFUZZ_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MAP_SIZE = 65536  # rocfuzz_dev_rt.h ROCFUZZ_MAP_SIZE
-NOT_YET = "(Step 3)"
+HALF = MAP_SIZE // 2
 
 
 # ---------------------------------------------------------------- building
@@ -59,7 +62,8 @@ def coverage_flags(root, salt):
             "-Xclang", "-fsanitize-coverage-trace-pc-guard",
             "-include", os.path.join(root, "src/rocfuzz_cc/afl_macros.h"),
             "-include", os.path.join(root, "src/rocfuzz_cov/rocfuzz_dev_rt.h"),
-            f"-DROCFUZZ_TU_SALT={salt}u"]
+            "-mllvm", "-amdgpu-attributor-enable=0",  # see rocfuzz_dev_rt.h
+            f"-DROCFUZZ_TU_SALT={salt}u", "-DROCFUZZ_PROFILE_BB"]
 
 
 def build(src, build_dir, arch, root, salt):
@@ -88,17 +92,20 @@ def build(src, build_dir, arch, root, salt):
 # ---------------------------------------------------------------- running
 
 def run_coverage(cmd):
-    """-> {map slot: thread count}, from TOOL_VERBOSE output of rocfuzz_host_rt."""
+    """-> ({map slot: warp count}, {guard number: (warps, lanes)}), from the
+    TOOL_VERBOSE output of rocfuzz_host_rt."""
     print("running with TOOL_VERBOSE=1")
     env = dict(os.environ, TOOL_VERBOSE="1")
     res = subprocess.run(cmd, env=env, capture_output=True, text=True, errors="replace")
     if res.returncode != 0:
         print(f"  warning: target exited with {res.returncode}")
-    counts = {int(s): int(c) for s, c in
-              re.findall(r"ROCFUZZ_COV: slot (\d+) count (\d+)", res.stdout + res.stderr)}
+    text = res.stdout + res.stderr
+    slots = {int(s): int(c) for s, c in re.findall(r"ROCFUZZ_COV: slot (\d+) count (\d+)", text)}
+    blocks = {int(b): (int(w), int(l)) for b, w, l in
+              re.findall(r"ROCFUZZ_BB: tu 0 block (\d+) warps (\d+) lanes (\d+)", text)}
     if "device_cov_quan" not in res.stdout:
         print("  warning: no device coverage summary in the output; was the map merged?")
-    return counts
+    return slots, blocks
 
 
 def run_kernel_trace(cmd, work):
@@ -134,7 +141,8 @@ GUARD_CALL = re.compile(r"call void @__sanitizer_cov_trace_pc_guard\(.*?(@__sanc
                         r"(?:[^,)]*, i64 0, i64 (\d+))?")
 DILOC = re.compile(r"^(![0-9]+) = !DILocation\(line: (\d+), column: (\d+)"
                    r"(?:.*?inlinedAt: (![0-9]+))?")
-DEFINE = re.compile(r"^define .*?@([\w.$]+)\(")
+DEFINE = re.compile(r"^define (.*?)@([\w.$]+)\(")
+SUCC = re.compile(r"\blabel %([\w.$-]+)")
 LABEL = re.compile(r"^([\w.$-]+):")
 DBG = re.compile(r", !dbg (![0-9]+)")
 SKIP = ("call void @llvm.dbg.", "#dbg_", "call void @__sanitizer_cov_trace_pc_guard(")
@@ -148,7 +156,8 @@ def ir_opcode(text):
 
 
 def parse_ir(path):
-    """-> [guard dict] in guard-id order: function, IR block, line, instrs, opcodes."""
+    """-> ([guard dict] in guard-number order: function, IR block, line, instrs),
+    {function: CFG dict}, guard arrays consistent with guard calls."""
     lines = open(path).read().splitlines()
     raw = {m[1]: (int(m[2]), m[4]) for m in map(DILOC.match, lines) if m}
 
@@ -170,10 +179,14 @@ def parse_ir(path):
             offset += int(m[2])
 
     guards, func, block, cur = {}, None, None, None
+    # per function: kernel?, entry block, successor labels, guard per block, ret blocks
+    cfgs = {}
     for line in lines:
         m = DEFINE.match(line)
         if m:
-            func, block, cur = m[1], "entry", None
+            func, block, cur = m[2], "entry", None
+            cfg = cfgs[func] = {"kernel": "amdgpu_kernel" in m[1], "entry": block,
+                                "succ": defaultdict(list), "guard": {}, "ret": set()}
             continue
         if func is None:
             continue
@@ -187,9 +200,13 @@ def parse_ir(path):
         text = line.strip()
         if not text:
             continue
+        cfg["succ"][block] += SUCC.findall(text)
+        if text.startswith("ret "):
+            cfg["ret"].add(block)
         m = GUARD_CALL.search(text)
         if m:
             gid = array_base.get(m[1], 0) + int(m[2] or 0)
+            cfg["guard"][block] = gid
             d = DBG.search(text)
             cur = guards[gid] = {"function": func, "block": block, "instrs": [],
                                  "line": locs.get(d[1], 0) if d else 0}
@@ -201,7 +218,7 @@ def parse_ir(path):
             if not cur["line"] and d:
                 cur["line"] = locs.get(d[1], 0)
             cur["instrs"].append(DBG.sub("", text).split(", !")[0])
-    return [guards[g] for g in sorted(guards)], len(guards) == offset
+    return [guards[g] for g in sorted(guards)], cfgs, len(guards) == offset
 
 
 def demangle(names):
@@ -214,31 +231,106 @@ def demangle(names):
 
 # ---------------------------------------------------------------- tables
 
-def build_tables(guards, counts, salt, launches, src_lines):
-    base = MAP_SIZE // 2 + salt % (MAP_SIZE // 2)
-    slot_of = lambda gid: MAP_SIZE // 2 + (base - MAP_SIZE // 2 + gid) % (MAP_SIZE // 2)
+def bb_id(salt, gid):
+    """Block id the device runtime gives guard number gid (guard_init)."""
+    return (salt + gid) & 0xFFFFFFFF
+
+
+def edge_slot(prev_id, cur_id):
+    """Map slot of edge prev -> cur, as __sanitizer_cov_trace_pc_guard computes
+    it; prev_id None is a thread's first block (prev = 0)."""
+    prev = 0 if prev_id is None else (prev_id >> 1) & 0xFFFF
+    return HALF + ((prev ^ cur_id) % HALF)
+
+
+def guarded_successors(cfg, start):
+    """Guarded blocks reachable from block start through unguarded blocks only
+    (the coverage pass leaves out blocks it can prove redundant), and whether a
+    return is reachable that way."""
+    found, returns, seen = [], start in cfg["ret"], set()
+    todo = list(cfg["succ"][start])
+    while todo:
+        b = todo.pop()
+        if b in seen:
+            continue
+        seen.add(b)
+        if b in cfg["guard"]:
+            found.append(b)
+            continue
+        returns |= b in cfg["ret"]
+        todo += cfg["succ"][b]
+    return found, returns
+
+
+def edge_table(guards, cfgs, slots, salt, label):
+    """edges.csv rows: every CFG edge between guarded blocks plus each kernel's
+    start edge, then edges between kernels and unexplained slots seen in the map."""
+    edges, exits = [], []
+    for func, cfg in cfgs.items():
+        for block, gid in cfg["guard"].items():
+            succ, returns = guarded_successors(cfg, block)
+            for b in succ:
+                edges.append((gid, cfg["guard"][b], "branch"))
+            if returns and cfg["kernel"]:
+                exits.append(gid)
+        if cfg["kernel"] and cfg["entry"] in cfg["guard"]:
+            edges.append((None, cfg["guard"][cfg["entry"]], "kernel start"))
+    slot = lambda e: edge_slot(None if e[0] is None else bb_id(salt, e[0]), bb_id(salt, e[1]))
+    known = {slot(e) for e in edges}
+    # prev is not cleared between kernels (as in cuFuzz), so a thread's first
+    # block can pair with the last block of the kernel it ran before
+    for a in exits:
+        for func, cfg in cfgs.items():
+            if cfg["kernel"] and cfg["entry"] in cfg["guard"]:
+                e = (a, cfg["guard"][cfg["entry"]], "after previous kernel")
+                if slots.get(slot(e)) and slot(e) not in known:
+                    edges.append(e)
+    by_slot = Counter(slot(e) for e in edges)
+
+    def side(gid):
+        if gid is None:
+            return ["", "(start)", ""]
+        f, bb = label[gid]
+        return [f, bb, guards[gid]["line"] or "?"]
+
+    rows = []
+    for e in edges:
+        s = slot(e)
+        note = f"slot shared by {by_slot[s]} edges" if by_slot[s] > 1 else ""
+        rows.append(side(e[0]) + side(e[1]) + [e[2], s, slots.get(s, 0), note])
+    explained = set(by_slot)
+    for s in sorted(set(slots) - explained):
+        rows.append(["?", "?", "?", "?", "?", "?", "unknown (call or unlisted kernel order)",
+                     s, slots[s], ""])
+    return (["from function", "from bb", "from line", "to function", "to bb", "to line",
+             "kind", "map slot", "warp count", "note"], rows)
+
+
+def build_tables(guards, cfgs, slots, blocks, salt, launches, src_lines):
     names = demangle(sorted({g["function"] for g in guards}))
     tables = {}
 
     # --- basic blocks
-    rows, per_func = [], defaultdict(lambda: [0, 0, 0])  # blocks, covered, IR instrs run
-    bb_index = Counter()
+    rows, per_func = [], defaultdict(lambda: [0, 0, 0, 0])  # blocks, covered, warp/thread instrs
+    bb_index, label = Counter(), {}
     for gid, g in enumerate(guards):
         func = names[g["function"]]
-        hits = counts.get(slot_of(gid), 0)
+        warps, lanes = blocks.get(gid, (0, 0))
         bb = bb_index[func]
         bb_index[func] += 1
+        label[gid] = (func, bb)
         line = g["line"]
         source = src_lines[line - 1].strip() if 0 < line <= len(src_lines) else ""
         per_func[func][0] += 1
-        per_func[func][1] += bool(hits)
-        per_func[func][2] += hits * len(g["instrs"])
+        per_func[func][1] += bool(warps)
+        per_func[func][2] += warps * len(g["instrs"])
+        per_func[func][3] += lanes * len(g["instrs"])
         rows.append([func, "no", bb, line or "?", source, g["block"], len(g["instrs"]),
-                     g["instrs"][0] if g["instrs"] else "-", hits, NOT_YET,
-                     "yes" if hits else "NO", slot_of(gid)])
+                     g["instrs"][0] if g["instrs"] else "-", lanes, warps,
+                     "yes" if warps else "NO", bb_id(salt, gid)])
     tables["basic_blocks"] = (
         ["function", "degenerate CFG", "bb", "line", "source", "IR block", "IR instrs",
-         "identified by", "thread hits", "warp hits", "covered", "map slot"], rows)
+         "identified by", "thread hits", "warp hits", "covered", "bb id"], rows)
 
     # --- kernel launches. Only kernels from the instrumented source: HIP also
     # launches its own (__amd_rocclr_copyBuffer for hipMemcpy, ...), and the
@@ -252,34 +344,39 @@ def build_tables(guards, counts, salt, launches, src_lines):
         if key is None:
             skipped[name] += 1
             continue
-        blocks, covered, ir_instrs = per_func[key]
-        rows.append([lid, name, l["grid"], l["block"], l["ctas"], NOT_YET,
-                     ir_instrs, f"{covered}/{blocks}"])
+        nblocks, covered, warp_instrs, thread_instrs = per_func[key]
+        rows.append([lid, name, l["grid"], l["block"], l["ctas"], warp_instrs,
+                     thread_instrs, f"{covered}/{nblocks}"])
         lid += 1
     if skipped:
         print("  skipped launches not in the source: " +
               ", ".join(f"{n} x{c}" for n, c in sorted(skipped.items())))
     if not launches:
-        for func, (blocks, covered, ir_instrs) in per_func.items():
-            rows.append(["?", func, "?", "?", "?", NOT_YET, ir_instrs, f"{covered}/{blocks}"])
+        for func, (nblocks, covered, warp_instrs, thread_instrs) in per_func.items():
+            rows.append(["?", func, "?", "?", "?", warp_instrs, thread_instrs,
+                         f"{covered}/{nblocks}"])
     tables["kernels"] = (
-        ["launch", "kernel", "grid", "block", "CTAs", "warp instrs",
+        ["launch", "kernel", "grid", "block", "CTAs", "IR instrs (warp, all launches)",
          "IR instrs (thread, all launches)", "BBs covered"], rows)
 
     # --- IR opcode histogram
-    hist, static = Counter(), Counter()
+    hist, warp_hist, static = Counter(), Counter(), Counter()
     for gid, g in enumerate(guards):
-        hits = counts.get(slot_of(gid), 0)
+        warps, lanes = blocks.get(gid, (0, 0))
         for ins in g["instrs"]:
             key = (names[g["function"]], ir_opcode(ins))
             static[key] += 1
-            hist[key] += hits
-    rows = [["all", f, op, static[(f, op)], NOT_YET, hist[(f, op)]]
+            warp_hist[key] += warps
+            hist[key] += lanes
+    rows = [["all", f, op, static[(f, op)], warp_hist[(f, op)], hist[(f, op)]]
             for (f, op) in sorted(hist, key=lambda k: (k[0], -hist[k], k[1]))]
     tables["opcodes"] = (
         ["launch", "kernel", "IR opcode", "static count", "warp count", "thread count"], rows)
 
-    order = ["kernels", "basic_blocks", "opcodes"]
+    # --- edges (debugging aid, no NVBit counterpart)
+    tables["edges"] = edge_table(guards, cfgs, slots, salt, label)
+
+    order = ["kernels", "basic_blocks", "opcodes", "edges"]
     return [(k,) + tables[k] for k in order]
 
 
@@ -307,14 +404,14 @@ def main():
 
     with tempfile.TemporaryDirectory() as build_dir:
         binary, ir = build(os.path.abspath(opt.target), build_dir, gpu_arch(), root, salt)
-        guards, consistent = parse_ir(ir)
+        guards, cfgs, consistent = parse_ir(ir)
         if not consistent:
             print("  warning: guard calls and guard arrays disagree; block ids may be off")
         cmd = [binary] + opt.args
-        counts = run_coverage(cmd)
+        slots, blocks = run_coverage(cmd)
         launches = run_kernel_trace(cmd, build_dir)
 
-    for key, headers, rows in build_tables(guards, counts, salt, launches, src_lines):
+    for key, headers, rows in build_tables(guards, cfgs, slots, blocks, salt, launches, src_lines):
         path = os.path.join(out, f"{key}.csv")
         with open(path, "w", newline="") as f:
             csv.writer(f).writerows([headers] + rows)

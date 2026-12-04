@@ -57,6 +57,19 @@ extern "C" void rocfuzz_register_map(const void *map_symbol) {
   }
 }
 
+/* Per-block counters from translation units built with -DROCFUZZ_PROFILE_BB
+   (rocfuzz_table.py only). */
+static const void *bb_warps[MAX_MAPS], *bb_lanes[MAX_MAPS];
+static int n_profiles;
+
+extern "C" void rocfuzz_register_bb_profile(const void *warps_symbol,
+                                            const void *lanes_symbol) {
+  if (n_profiles < MAX_MAPS) {
+    bb_warps[n_profiles] = warps_symbol;
+    bb_lanes[n_profiles++] = lanes_symbol;
+  }
+}
+
 /* Device coverage goes into the upper half of AFL's map. afl-fuzz sizes the
    map from the target's host edges and only reads that many bytes unless
    CUFUZZ_MAP_SIZE forces it larger, the same requirement as cuFuzz. Outside
@@ -192,6 +205,23 @@ static void merge_device_coverage(void) {
   memcpy(__afl_area_ptr, merged_cov, MAP_SIZE);
 }
 
+/* Prints the per-block counters, one line per block that ran:
+   ROCFUZZ_BB: tu <n> block <guard number> warps <w> lanes <l>. */
+static void dump_bb_profile(void) {
+  static uint32_t warps[MAP_SIZE], lanes[MAP_SIZE];
+  for (int t = 0; t < n_profiles; t++) {
+    if (hipMemcpyFromSymbol(warps, bb_warps[t], sizeof(warps)) != hipSuccess ||
+        hipMemcpyFromSymbol(lanes, bb_lanes[t], sizeof(lanes)) != hipSuccess) {
+      fprintf(stderr, "ROCFUZZ_COV: reading block profile %d failed\n", t);
+      continue;
+    }
+    for (int ix = 0; ix < MAP_SIZE; ix++)
+      if (warps[ix])
+        fprintf(stdout, "ROCFUZZ_BB: tu %d block %d warps %u lanes %u\n", t, ix,
+                warps[ix], lanes[ix]);
+  }
+}
+
 /* Linked with -Wl,--wrap=__hipUnregisterFatBinary. HIP's generated module
    destructor calls this to unload each code object; an atexit() handler
    would run after that and could no longer read the maps. Merge before the
@@ -202,6 +232,7 @@ extern "C" void __wrap___hipUnregisterFatBinary(void **modules) {
   if (!done) {
     done = 1;
     merge_device_coverage();
+    dump_bb_profile();
   }
   __real___hipUnregisterFatBinary(modules);
 }
