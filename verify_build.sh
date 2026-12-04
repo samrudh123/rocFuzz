@@ -21,8 +21,9 @@ AFL_DIR="$ROOT/Tools/AFLplusplus"
 AFL_FUZZ="$AFL_DIR/afl-fuzz"
 AFL_SHOWMAP="$AFL_DIR/afl-showmap"
 AFL_COMPILER_RT="$AFL_DIR/afl-compiler-rt.o"
+ROCFUZZ_HOST_RT="$ROOT/src/rocfuzz_cov/rocfuzz_host_rt.o"
 
-for p in "$AFL_FUZZ" "$AFL_SHOWMAP" "$AFL_COMPILER_RT"; do
+for p in "$AFL_FUZZ" "$AFL_SHOWMAP" "$AFL_COMPILER_RT" "$ROCFUZZ_HOST_RT"; do
     if [ ! -e "$p" ]; then
         echo "ERROR: missing $p (run ./build.sh first)" >&2
         exit 1
@@ -72,10 +73,31 @@ echo "=== Building host-instrumented sample applications ==="
 HOST_COV="-Xarch_host -fsanitize-coverage=trace-pc-guard -include $ROOT/src/rocfuzz_cc/afl_macros.h"
 AFL_RT="$AFL_COMPILER_RT -ldl -Wl,--dynamic-list=$AFL_DIR/dynamic_list.txt"
 
-for app in sampleApp sampleApp_persistent; do
-    hipcc "$app.hip" -O2 --offload-arch="$GPU_ARCH" $HOST_COV -c -o "oracle_out/$app.o"
-    hipcc "oracle_out/$app.o" -O2 --offload-arch="$GPU_ARCH" $AFL_RT -o "$app.out"
+# sampleApp-hostcov is the control for the device-coverage oracle. The
+# persistent binary stays host-only until Step 4 merges device coverage per
+# loop iteration.
+for app in sampleApp:sampleApp-hostcov sampleApp_persistent:sampleApp_persistent; do
+    src=${app%%:*}
+    out=${app#*:}
+    hipcc "$src.hip" -O2 --offload-arch="$GPU_ARCH" $HOST_COV -c -o "oracle_out/$out.o"
+    hipcc "oracle_out/$out.o" -O2 --offload-arch="$GPU_ARCH" $AFL_RT -o "$out.out"
 done
+
+echo "=== Building device-instrumented sample application ==="
+# cuFuzz gets device coverage by AFL_PRELOAD-ing its NVBit tool; rocFuzz
+# compiles it in. -Xclang passes trace-pc-guard to the host and device
+# compiles alike, rocfuzz_dev_rt.h supplies the device callbacks, and
+# rocfuzz_host_rt.o merges the device map into AFL's just before HIP unloads
+# the code object (hence the --wrap).
+DEV_COV="-Xclang -fsanitize-coverage-type=3 -Xclang -fsanitize-coverage-trace-pc-guard"
+DEV_COV="$DEV_COV -include $ROOT/src/rocfuzz_cc/afl_macros.h -include $ROOT/src/rocfuzz_cov/rocfuzz_dev_rt.h"
+
+# Per-file salt for the device block ids (see rocfuzz_dev_rt.h).
+SALT=$(printf '%s' sampleApp.hip | cksum | cut -d' ' -f1)
+hipcc sampleApp.hip -O2 --offload-arch="$GPU_ARCH" $DEV_COV -DROCFUZZ_TU_SALT="${SALT}u" \
+    -c -o oracle_out/sampleApp.o
+hipcc oracle_out/sampleApp.o -O2 --offload-arch="$GPU_ARCH" "$ROCFUZZ_HOST_RT" $AFL_RT \
+    -Wl,--wrap=__hipUnregisterFatBinary -o sampleApp.out
 
 export AFL_SKIP_CPUFREQ=1 AFL_NO_AFFINITY=1 CUFUZZ_MAP_SIZE=65536
 # Same timeout as cuFuzz; HIP start-up takes about 0.1 s here.
@@ -84,8 +106,8 @@ SHOWMAP_T=1000000
 echo "=== Host-coverage oracle (afl-showmap) ==="
 for run in "host3 in/test3.txt" "host7 in/test7.txt" "nofile oracle_out/does_not_exist"; do
     set -- $run
-    if ! "$AFL_SHOWMAP" -q -t "$SHOWMAP_T" -o "oracle_out/map.$1" -- ./sampleApp.out "$2"; then
-        echo "ERROR: afl-showmap failed on sampleApp.out $2" >&2
+    if ! "$AFL_SHOWMAP" -q -t "$SHOWMAP_T" -o "oracle_out/map.$1" -- ./sampleApp-hostcov.out "$2"; then
+        echo "ERROR: afl-showmap failed on sampleApp-hostcov.out $2" >&2
         exit 1
     fi
 done
@@ -101,8 +123,7 @@ if cmp -s oracle_out/map.host3 oracle_out/map.nofile; then
 fi
 
 # Host code never branches on select; only the kernel does. Seeing that
-# difference needs device coverage, which is what cuFuzz's NVBit run adds.
-# Step 2 turns this into a check that the device maps differ.
+# difference needs device coverage, which the device oracle below checks.
 if ! cmp -s oracle_out/map.host3 oracle_out/map.host7; then
     echo "ERROR: host maps differ for select=3 and select=7; host code is not expected to branch on select" >&2
     exit 1
@@ -111,9 +132,47 @@ fi
 HOST_TUPLES=$(grep -c ':' oracle_out/map.host3 || true)
 echo "HOST_COV_OK host_tuples=$HOST_TUPLES"
 
+echo "=== Device-coverage oracle (afl-showmap) ==="
+for run in "dev3 in/test3.txt" "dev3b in/test3.txt" "dev7 in/test7.txt"; do
+    set -- $run
+    if ! TOOL_VERBOSE=1 "$AFL_SHOWMAP" -t "$SHOWMAP_T" -o "oracle_out/map.$1" -- ./sampleApp.out "$2" \
+            > "oracle_out/device_$1.log" 2>&1; then
+        echo "ERROR: afl-showmap failed on sampleApp.out $2; see targets/sampleApp/oracle_out/device_$1.log" >&2
+        tail -n 30 "oracle_out/device_$1.log" >&2
+        exit 1
+    fi
+done
+
+# Device-side bytes written into the quantized coverage map (cuFuzz checks
+# the same line from its NVBit tool).
+DEV_BYTES=$(sed -n 's/.*device_cov_quan: bytes_set_in_map: \([0-9][0-9]*\).*/\1/p' oracle_out/device_dev3.log | tail -n 1)
+if [ -z "$DEV_BYTES" ] || [ "$DEV_BYTES" -lt 1 ]; then
+    echo "ERROR: device coverage map is empty (bytes_set_in_map=${DEV_BYTES:-unset})" >&2
+    tail -n 30 oracle_out/device_dev3.log >&2
+    exit 1
+fi
+
+if cmp -s oracle_out/map.host3 oracle_out/map.dev3; then
+    echo "ERROR: device-instrumented map is identical to the host-only control (device coverage did not land)" >&2
+    exit 1
+fi
+
+if cmp -s oracle_out/map.dev3 oracle_out/map.dev7; then
+    echo "ERROR: select=3 and select=7 give the same device coverage" >&2
+    exit 1
+fi
+
+if ! cmp -s oracle_out/map.dev3 oracle_out/map.dev3b; then
+    echo "ERROR: the same input gave two different maps (unstable device coverage)" >&2
+    exit 1
+fi
+
+DEV_TUPLES=$(grep -c ':' oracle_out/map.dev3 || true)
+echo "DEVICE_COV_OK device_bytes=$DEV_BYTES host_tuples=$HOST_TUPLES total_tuples=$DEV_TUPLES"
+
 export AFL_NO_UI=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1
 
-echo "=== Running AFL++ for 200 executions (host coverage only) ==="
+echo "=== Running AFL++ for 200 executions (host + device coverage) ==="
 if ! "$AFL_FUZZ" -x sample.dict -i in/ -o out/ \
         -t 1000000 -E 200 ./sampleApp.out @@ > oracle_out/afl.log 2>&1; then
     echo "ERROR: afl-fuzz failed; see targets/sampleApp/oracle_out/afl.log" >&2
@@ -148,7 +207,7 @@ fi
 
 echo ""
 echo "=== Verification Complete ==="
-echo "HOST_FUZZ_OK execs=$EXECS execs_per_sec=$(afl_stat out execs_per_sec)" \
-     "stability=$(afl_stat out stability)"
+echo "FUZZ_OK execs=$EXECS execs_per_sec=$(afl_stat out execs_per_sec)" \
+     "stability=$(afl_stat out stability) corpus=$(afl_stat out corpus_count)"
 echo "PERSISTENT_OK execs=$P_EXECS execs_per_sec=$(afl_stat oracle_out/persistent_out execs_per_sec)" \
      "stability=$(afl_stat oracle_out/persistent_out stability)"

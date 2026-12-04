@@ -30,3 +30,6 @@ targets/sampleApp/out/
 targets/sampleApp/oracle_out/
 # Written by sampleApp_persistent on every input (write_input_to_file)
 targets/sampleApp/.cur_input
+
+# Output of scripts/rocfuzz_table.py
+rocfuzz_report_*/
