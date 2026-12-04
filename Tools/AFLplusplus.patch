@@ -1,0 +1,158 @@
+diff --git a/include/asanfuzz.h b/include/asanfuzz.h
+index 37b2872f..13a2ef73 100644
+--- a/include/asanfuzz.h
++++ b/include/asanfuzz.h
+@@ -43,8 +43,9 @@ enum SanitizerAbstraction {
+                        // sensitive and default for SAND. Not missing bugs.
+   UNIQUE_TRACE,      // Feed all unique trace to sanitizers, the most sensitive
+                      // and not missing bugs.
+-  COVERAGE_INCREASE  // Feed all coverage increasing cases to sanitizers, the
+-                     // least sensitive at a risk of missing ~20% bugs.
++  COVERAGE_INCREASE,  // Feed all coverage increasing cases to sanitizers, the
++                      // least sensitive at a risk of missing ~20% bugs.
++  ALL_TRACE           // CUFUZZ: feed every input to sanitizers
+ 
+ };
+ 
+diff --git a/src/afl-forkserver.c b/src/afl-forkserver.c
+index 17757284..9258a672 100644
+--- a/src/afl-forkserver.c
++++ b/src/afl-forkserver.c
+@@ -1584,6 +1584,19 @@ void afl_fsrv_start(afl_forkserver_t *fsrv, char **argv,
+ 
+         if (!fsrv->map_size) { fsrv->map_size = MAP_SIZE; }
+ 
++        /* CUFUZZ: Force the map size to a bigger size to include device coverage info */
++        {
++
++          char *ptr;
++          if ((ptr = getenv("CUFUZZ_MAP_SIZE"))) {
++
++            tmp_map_size = atoi(ptr);
++            ACTF("cufuzz: tmp_map_size %u", tmp_map_size);
++
++          }
++
++        }
++
+         fsrv->real_map_size = tmp_map_size;
+ 
+         if (tmp_map_size % 64) {
+@@ -1903,6 +1916,14 @@ void afl_fsrv_start(afl_forkserver_t *fsrv, char **argv,
+ 
+           if (!fsrv->map_size) { fsrv->map_size = MAP_SIZE; }
+ 
++          /* CUFUZZ: Force the map size to a bigger size to include device coverage info */
++          {
++
++            char *ptr;
++            if ((ptr = getenv("CUFUZZ_MAP_SIZE"))) { tmp_map_size = atoi(ptr); }
++
++          }
++
+           fsrv->real_map_size = tmp_map_size;
+ 
+           if (tmp_map_size % 64) {
+diff --git a/src/afl-fuzz-bitmap.c b/src/afl-fuzz-bitmap.c
+index b7295d42..c62223a4 100644
+--- a/src/afl-fuzz-bitmap.c
++++ b/src/afl-fuzz-bitmap.c
+@@ -1041,6 +1041,13 @@ u8 __attribute__((hot)) save_if_interesting(afl_state_t *afl, void *mem,
+ 
+     }
+ 
++    if (unlikely(afl->san_binary_length) &&
++        likely(afl->san_abstraction == ALL_TRACE)) {
++
++      feed_san = 1;
++
++    }
++
+     if (feed_san) {
+ 
+       /* The input seems interested to other sanitizers, feed it into extra
+@@ -1077,7 +1084,27 @@ u8 __attribute__((hot)) save_if_interesting(afl_state_t *afl, void *mem,
+ 
+         if (likely(!san_sent)) {
+ 
+-          afl_fsrv_write_to_testcase(&afl->san_fsrvs[san_idx], mem, len);
++          /* CUFUZZ: 4.31c called write_to_testcase(afl) so @@ stays on disk.
++             5.x san_fsrv write can be shmem-only; wrappers fopen() the
++             file and then compute-sanitizer never sees the input. */
++          if (afl->fsrv.out_file) {
++
++            s32 fd = open(afl->fsrv.out_file, O_WRONLY | O_CREAT | O_TRUNC,
++                          afl->fsrv.perm);
++            if (fd < 0) {
++
++              PFATAL("Unable to create '%s'", afl->fsrv.out_file);
++
++            }
++
++            ck_write(fd, mem, len, afl->fsrv.out_file);
++            close(fd);
++
++          } else {
++
++            afl_fsrv_write_to_testcase(&afl->san_fsrvs[san_idx], mem, len);
++
++          }
+ 
+         }
+ 
+diff --git a/src/afl-fuzz-sanfuzz.c b/src/afl-fuzz-sanfuzz.c
+index 1ff9bbdd..95f20bda 100644
+--- a/src/afl-fuzz-sanfuzz.c
++++ b/src/afl-fuzz-sanfuzz.c
+@@ -42,6 +42,15 @@ void sanfuzz_exec_child(afl_forkserver_t *fsrv, char **argv) {
+   // In case users provide the normally instrumented binaries, this servers as
+   // the last resort to avoid collecting incorrect coverage.
+   setenv("AFL_LLVM_ONLY_FSRV", "1", 0);
++
++  /* CUFUZZ: AFL_PRELOAD (NVBit) is only for the main coverage binary.
++     SAND -w wrappers are a separate process and must not inherit it. */
++  unsetenv("LD_PRELOAD");
++  unsetenv("AFL_PRELOAD");
++#ifdef __APPLE__
++  unsetenv("DYLD_INSERT_LIBRARIES");
++#endif
++
+   execv(fsrv->target_path, argv);
+ 
+ }
+diff --git a/src/afl-fuzz.c b/src/afl-fuzz.c
+index b392acd8..8ecc5293 100644
+--- a/src/afl-fuzz.c
++++ b/src/afl-fuzz.c
+@@ -2969,6 +2969,10 @@ void afl_alloc_shared_memory(afl_state_t *afl) {
+ 
+     afl->san_abstraction = UNIQUE_TRACE;
+ 
++  } else if (!strcmp(san_abstraction, "all_trace")) {
++
++    afl->san_abstraction = ALL_TRACE;
++
+   } else {
+ 
+     FATAL("Unknown sanitizer abstraction: %s", san_abstraction);
+@@ -3108,6 +3112,10 @@ void afl_alloc_shared_memory(afl_state_t *afl) {
+ 
+       OKF("SAND forkserver for %s successfully started", afl->san_binary[i]);
+ 
++      /* CUFUZZ: -w wrappers fopen() @@; they do not consume AFL shmem. */
++      afl->san_fsrvs[i].use_shmem_fuzz = 0;
++      afl->san_fsrvs[i].no_unlink = 1;
++
+     }
+ 
+     OKF("All forkservers for extra sanitizers instrumented binaries are up and "
+@@ -3221,7 +3229,8 @@ void afl_alloc_shared_memory(afl_state_t *afl) {
+ 
+   }
+ 
+-  if (afl->fsrv.out_file && afl->fsrv.use_shmem_fuzz) {
++  if (afl->fsrv.out_file && afl->fsrv.use_shmem_fuzz &&
++      !afl->san_binary_length) {
+ 
+     unlink(afl->fsrv.out_file);
+     if (afl->fsrv.out_file) { ck_free(afl->fsrv.out_file); }
