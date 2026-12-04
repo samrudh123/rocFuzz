@@ -2,7 +2,8 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
- * Modified for ROCm/HIP by rocFuzz: converted with hipify-perl.
+ * Modified for ROCm/HIP by rocFuzz: converted with hipify-perl; removed the
+ * per-input sync() in write_input_to_file().
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -89,8 +90,11 @@ void write_input_to_file(const unsigned char *buf, size_t len) {
     if (f) {
         fwrite(buf, 1, len, f);
         fclose(f);
-        // Make sure data is written to disk
-        sync();
+        // rocFuzz: cuFuzz calls sync() here. It is not needed: once fclose()
+        // returns, other processes (the SAND wrappers) read the data from the
+        // page cache. Flushing every filesystem per input cut persistent
+        // fuzzing from ~672 to ~12.7 execs/s on gfx1200.
+        // sync();
     }
 }
 
