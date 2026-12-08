@@ -1,6 +1,6 @@
 #!/bin/sh
 # rocFuzz build script
-# Builds AFL++ and the coverage runtime. Later steps add the sanitizer wrappers.
+# Builds AFL++, the coverage runtime, the memory oracles and the SAND wrappers.
 
 set -e
 
@@ -34,5 +34,24 @@ echo "=== Step 2: Building rocFuzz coverage runtime ==="
 # of its own to the target's map.
 cd "$ROOT/src/rocfuzz_cov"
 hipcc -O2 -I"$ROOT/Tools/AFLplusplus/include" -c rocfuzz_host_rt.cpp -o rocfuzz_host_rt.o
+
+echo "=== Step 3: Building memory oracles ==="
+# librocfuzz_guard.so: guard-page allocator, LD_PRELOADed into the vanilla app
+# in place of compute-sanitizer memcheck. hsa_asan_shim.o: linked into
+# host-ASan builds so ROCm's ASan runtime doesn't touch VRAM from the CPU.
+cd "$ROOT/src/rocfuzz_san"
+hipcc -O2 -fPIC -shared rocfuzz_guard.cpp -ldl -o librocfuzz_guard.so
+hipcc -O2 -x c -c hsa_asan_shim.c -o hsa_asan_shim.o
+
+echo "=== Step 4: Building sanitizer wrappers ==="
+# Same build as cuFuzz's src/cufuzz_sand. initcheck and racecheck have no
+# ROCm equivalent, so only the guard (memcheck) and ASan wrappers exist.
+cd "$ROOT/src/rocfuzz_sand"
+AFL_CC="$ROOT/Tools/AFLplusplus/afl-clang-fast"
+SAN_PATHS="-DROCFUZZ_GUARD_LIB_DEFAULT=\"$ROOT/src/rocfuzz_san/librocfuzz_guard.so\" -DROCFUZZ_LSAN_SUPP_DEFAULT=\"$ROOT/src/rocfuzz_san/lsan.supp\""
+AFL_LLVM_ONLY_FSRV=1 "$AFL_CC" -O2 $SAN_PATHS wrapper_san.c -o wrapper_memcheck.out
+AFL_LLVM_ONLY_FSRV=1 "$AFL_CC" -DSAN_MODE_ASAN -O2 $SAN_PATHS wrapper_san.c -o wrapper_asan.out
+AFL_LLVM_ONLY_FSRV=1 "$AFL_CC" -O2 $SAN_PATHS wrapper_persistent_san.c -o wrapper_persistent_memcheck.out
+AFL_LLVM_ONLY_FSRV=1 "$AFL_CC" -DSAN_MODE_ASAN -O2 $SAN_PATHS wrapper_persistent_san.c -o wrapper_persistent_asan.out
 
 echo "=== Build Complete ==="

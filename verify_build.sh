@@ -22,8 +22,14 @@ AFL_FUZZ="$AFL_DIR/afl-fuzz"
 AFL_SHOWMAP="$AFL_DIR/afl-showmap"
 AFL_COMPILER_RT="$AFL_DIR/afl-compiler-rt.o"
 ROCFUZZ_HOST_RT="$ROOT/src/rocfuzz_cov/rocfuzz_host_rt.o"
+GUARD_LIB="$ROOT/src/rocfuzz_san/librocfuzz_guard.so"
+ASAN_SHIM="$ROOT/src/rocfuzz_san/hsa_asan_shim.o"
+LSAN_SUPP="$ROOT/src/rocfuzz_san/lsan.supp"
+SAND_DIR="$ROOT/src/rocfuzz_sand"
 
-for p in "$AFL_FUZZ" "$AFL_SHOWMAP" "$AFL_COMPILER_RT" "$ROCFUZZ_HOST_RT"; do
+for p in "$AFL_FUZZ" "$AFL_SHOWMAP" "$AFL_COMPILER_RT" "$ROCFUZZ_HOST_RT" "$GUARD_LIB" \
+         "$ASAN_SHIM" "$SAND_DIR/wrapper_memcheck.out" "$SAND_DIR/wrapper_asan.out" \
+         "$SAND_DIR/wrapper_persistent_memcheck.out" "$SAND_DIR/wrapper_persistent_asan.out"; do
     if [ ! -e "$p" ]; then
         echo "ERROR: missing $p (run ./build.sh first)" >&2
         exit 1
@@ -48,7 +54,7 @@ hipcc sampleApp.hip -O2 -Rpass-analysis=kernel-resource-usage \
 
 echo "=== Baseline oracle (vanilla binary, every select value) ==="
 # select=6 reads out of bounds but does not fault on the GPU; it is expected
-# to pass here. Catching it is the job of the memory oracle (Step 6).
+# to pass here. The guard-allocator oracle below catches it.
 for s in 0 1 2 3 4 5 6 7 8; do
     printf '%s\n' "$s" > oracle_out/sel.txt
     if ! ./sampleApp-vanilla.out oracle_out/sel.txt > "oracle_out/vanilla_$s.log" 2>&1; then
@@ -62,6 +68,50 @@ for s in 0 1 2 3 4 5 6 7 8; do
 done
 
 echo "BASELINE_OK selects=0..8"
+
+echo "=== Building host-ASan sample application ==="
+# cuFuzz's ASAN_APP. Device code can't take ASan on gfx1200 (no XNACK), so
+# only host code is checked; hsa_asan_shim.o keeps ROCm's ASan runtime from
+# writing allocation headers into VRAM.
+ASAN_RT_DIR=$(dirname "$(hipcc -fsanitize=address -shared-libsan -print-file-name=libclang_rt.asan-x86_64.so)")
+hipcc sampleApp.hip -O1 -g -fno-omit-frame-pointer -fsanitize=address -shared-libsan \
+    --offload-arch="$GPU_ARCH" -Wno-option-ignored -c -o oracle_out/sampleApp-asan.o
+hipcc oracle_out/sampleApp-asan.o "$ASAN_SHIM" -fsanitize=address -shared-libsan \
+    --offload-arch="$GPU_ARCH" -ldl -Wl,-rpath,"$ASAN_RT_DIR" -o sampleApp-asan.out
+
+echo "=== Memory oracles (guard allocator and host ASan, every select value) ==="
+# Guard allocator (src/rocfuzz_san/rocfuzz_guard.cpp), the stand-in for
+# compute-sanitizer memcheck: select=6 must exit 99 with a fault report, every
+# other select must pass unchanged.
+for s in 0 1 2 3 4 5 6 7 8; do
+    printf '%s\n' "$s" > oracle_out/sel.txt
+    code=0
+    LD_PRELOAD="$GUARD_LIB" ./sampleApp-vanilla.out oracle_out/sel.txt \
+        > "oracle_out/guard_$s.log" 2>&1 || code=$?
+    if [ "$s" = 6 ]; then
+        if [ "$code" != 99 ] || ! grep -q "ROCFUZZ_SAN: device memory fault after kernel" "oracle_out/guard_6.log"; then
+            echo "ERROR: guard allocator missed the select=6 out-of-bounds read (exit $code); see targets/sampleApp/oracle_out/guard_6.log" >&2
+            exit 1
+        fi
+    elif [ "$code" != 0 ] || ! grep -q "Test PASSED" "oracle_out/guard_$s.log"; then
+        echo "ERROR: select=$s fails under the guard allocator (exit $code); see targets/sampleApp/oracle_out/guard_$s.log" >&2
+        exit 1
+    fi
+done
+echo "GUARD_OK select=6 caught, selects 0-5,7,8 clean"
+
+# Host ASan has nothing to find in sampleApp (its bug is on the device); this
+# checks that an ASan build runs clean on HIP at all.
+for s in 3 6; do
+    printf '%s\n' "$s" > oracle_out/sel.txt
+    if ! ASAN_OPTIONS=protect_shadow_gap=0:exitcode=98 LSAN_OPTIONS=suppressions="$LSAN_SUPP" \
+            ./sampleApp-asan.out oracle_out/sel.txt > "oracle_out/asan_$s.log" 2>&1; then
+        echo "ERROR: sampleApp-asan.out fails on select=$s; see targets/sampleApp/oracle_out/asan_$s.log" >&2
+        tail -n 20 "oracle_out/asan_$s.log" >&2
+        exit 1
+    fi
+done
+echo "ASAN_OK selects=3,6"
 
 echo "=== Building host-instrumented sample application ==="
 # cuFuzz uses `nvcc --compiler-bindir afl-clang-fast++`. hipcc is clang 23 and
@@ -247,9 +297,65 @@ if [ -z "$P_EDGES" ] || [ "$P_EDGES" -le "$HOST_TUPLES" ]; then
     exit 1
 fi
 
+# SAND: the -w wrappers run the memory oracles on inputs with a new trace
+# (cuFuzz README "Basic Mode"). The guard wrapper must turn select=6 into a
+# saved crash. Stops at the first crash, or after 300 s.
+export ORIGINAL_APP=./sampleApp-vanilla.out ASAN_APP=./sampleApp-asan.out
+
+# Campaign time (ms) at which the first crash was saved, from its file name.
+first_crash_ms() {
+    ls "$1/default/crashes" | sed -n 's/.*,time:\([0-9]*\),.*/\1/p' | sort -n | head -n 1
+}
+
+# Every saved crash must be an input that selects 6.
+check_crashes() {
+    n=0
+    for f in "$1"/default/crashes/id*; do
+        [ -e "$f" ] || continue
+        ./sampleApp-vanilla.out "$f" > oracle_out/crash_replay.log 2>&1 || true
+        if ! grep -q "VectorOp select: 6 *$" oracle_out/crash_replay.log; then
+            echo "ERROR: saved crash $f is not select=6" >&2
+            exit 1
+        fi
+        n=$((n + 1))
+    done
+    if [ "$n" -lt 1 ]; then
+        echo "ERROR: no saved crashes in $1 (the SAND wrappers did not report select=6)" >&2
+        exit 1
+    fi
+}
+
+echo "=== Running AFL++ with SAND wrappers (guard allocator + host ASan) ==="
+if ! AFL_BENCH_UNTIL_CRASH=1 "$AFL_FUZZ" -x sample.dict -i in/ -o oracle_out/sand_out \
+        -w "$SAND_DIR/wrapper_memcheck.out" -w "$SAND_DIR/wrapper_asan.out" \
+        -t 1000000 -V 300 ./sampleApp.out @@ > oracle_out/afl_sand.log 2>&1; then
+    echo "ERROR: afl-fuzz failed; see targets/sampleApp/oracle_out/afl_sand.log" >&2
+    tail -n 30 oracle_out/afl_sand.log >&2
+    exit 1
+fi
+check_crashes oracle_out/sand_out
+
+echo "=== Running AFL++ with SAND wrappers (persistent mode) ==="
+# ORIGINAL_APP stays the vanilla, non-persistent build, as in cuFuzz.
+if ! COV_PERSISTENT=1 AFL_BENCH_UNTIL_CRASH=1 "$AFL_FUZZ" -x sample.dict -i in/ -o oracle_out/persistent_sand_out \
+        -w "$SAND_DIR/wrapper_persistent_memcheck.out" -w "$SAND_DIR/wrapper_persistent_asan.out" \
+        -t 1000000 -V 300 ./sampleApp_persistent.out @@ > oracle_out/afl_persistent_sand.log 2>&1; then
+    echo "ERROR: afl-fuzz failed; see targets/sampleApp/oracle_out/afl_persistent_sand.log" >&2
+    tail -n 30 oracle_out/afl_persistent_sand.log >&2
+    exit 1
+fi
+check_crashes oracle_out/persistent_sand_out
+
 echo ""
 echo "=== Verification Complete ==="
 echo "FUZZ_OK execs=$EXECS execs_per_sec=$(afl_stat out execs_per_sec)" \
      "stability=$(afl_stat out stability) corpus=$(afl_stat out corpus_count)"
 echo "PERSISTENT_OK execs=$P_EXECS execs_per_sec=$(afl_stat oracle_out/persistent_out execs_per_sec)" \
      "stability=$(afl_stat oracle_out/persistent_out stability) edges=$P_EDGES"
+echo "SAND_OK execs=$(afl_stat oracle_out/sand_out execs_done)" \
+     "saved_crashes=$(afl_stat oracle_out/sand_out saved_crashes)" \
+     "first_crash_ms=$(first_crash_ms oracle_out/sand_out)"
+echo "SAND_PERSISTENT_OK execs=$(afl_stat oracle_out/persistent_sand_out execs_done)" \
+     "saved_crashes=$(afl_stat oracle_out/persistent_sand_out saved_crashes)" \
+     "first_crash_ms=$(first_crash_ms oracle_out/persistent_sand_out)" \
+     "stability=$(afl_stat oracle_out/persistent_sand_out stability)"

@@ -1,0 +1,4 @@
+# LeakSanitizer suppressions for host-ASan builds (sampleApp-asan.out).
+# The HSA runtime leaves ~5.8 KB (102 objects) allocated at exit on every run.
+# Leaks in the application itself are still reported.
+leak:libhsa-runtime64.so
