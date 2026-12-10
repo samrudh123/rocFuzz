@@ -21,13 +21,16 @@ AFL_DIR="$ROOT/Tools/AFLplusplus"
 AFL_FUZZ="$AFL_DIR/afl-fuzz"
 AFL_SHOWMAP="$AFL_DIR/afl-showmap"
 AFL_COMPILER_RT="$AFL_DIR/afl-compiler-rt.o"
-ROCFUZZ_HOST_RT="$ROOT/src/rocfuzz_cov/rocfuzz_host_rt.o"
+ROCFUZZ_RT="$ROOT/src/rocfuzz_cov/librocfuzz_rt.so"
+ROCFUZZ_HIPCC="$ROOT/src/rocfuzz_cc/rocfuzz-hipcc"
+ROCFUZZ_CXX="$ROOT/src/rocfuzz_cc/rocfuzz-clang++"
 GUARD_LIB="$ROOT/src/rocfuzz_san/librocfuzz_guard.so"
 ASAN_SHIM="$ROOT/src/rocfuzz_san/hsa_asan_shim.o"
 LSAN_SUPP="$ROOT/src/rocfuzz_san/lsan.supp"
 SAND_DIR="$ROOT/src/rocfuzz_sand"
 
-for p in "$AFL_FUZZ" "$AFL_SHOWMAP" "$AFL_COMPILER_RT" "$ROCFUZZ_HOST_RT" "$GUARD_LIB" \
+for p in "$AFL_FUZZ" "$AFL_SHOWMAP" "$AFL_COMPILER_RT" "$ROCFUZZ_RT" "$ROCFUZZ_HIPCC" \
+         "$ROCFUZZ_CXX" "$GUARD_LIB" \
          "$ASAN_SHIM" "$SAND_DIR/wrapper_memcheck.out" "$SAND_DIR/wrapper_asan.out" \
          "$SAND_DIR/wrapper_persistent_memcheck.out" "$SAND_DIR/wrapper_persistent_asan.out"; do
     if [ ! -e "$p" ]; then
@@ -115,43 +118,30 @@ echo "ASAN_OK selects=3,6"
 
 echo "=== Building host-instrumented sample application ==="
 # cuFuzz uses `nvcc --compiler-bindir afl-clang-fast++`. hipcc is clang 23 and
-# cannot load AFL++'s LLVM 20 plugins, so instrument host code with clang's own
-# trace-pc-guard (AFL++'s "LLVM native" mode), take the __AFL_* macros from a
-# header, and link AFL++'s runtime the way afl-clang-fast++ would.
+# cannot load AFL++'s LLVM 20 plugins, so rocfuzz-hipcc (src/rocfuzz_cc) adds
+# clang's own trace-pc-guard (AFL++'s "LLVM native" mode) and the __AFL_*
+# macros, and links AFL++'s runtime the way afl-clang-fast++ would.
 # Compile and link separately: hipcc puts `-x hip` before every input, so an
 # .o given alongside the .hip would be parsed as HIP source.
-HOST_COV="-Xarch_host -fsanitize-coverage=trace-pc-guard -include $ROOT/src/rocfuzz_cc/afl_macros.h"
-AFL_RT="$AFL_COMPILER_RT -ldl -Wl,--dynamic-list=$AFL_DIR/dynamic_list.txt"
-
-# sampleApp-hostcov is the control for the device-coverage oracle.
-hipcc sampleApp.hip -O2 --offload-arch="$GPU_ARCH" $HOST_COV -c -o oracle_out/sampleApp-hostcov.o
-hipcc oracle_out/sampleApp-hostcov.o -O2 --offload-arch="$GPU_ARCH" $AFL_RT -o sampleApp-hostcov.out
+# sampleApp-hostcov (host coverage only) is the control for the device oracle.
+ROCFUZZ_CC_HOST_ONLY=1 "$ROCFUZZ_HIPCC" sampleApp.hip -O2 --offload-arch="$GPU_ARCH" \
+    -c -o oracle_out/sampleApp-hostcov.o
+ROCFUZZ_CC_HOST_ONLY=1 "$ROCFUZZ_HIPCC" oracle_out/sampleApp-hostcov.o -O2 \
+    --offload-arch="$GPU_ARCH" -o sampleApp-hostcov.out
 
 echo "=== Building device-instrumented sample applications ==="
 # cuFuzz gets device coverage by AFL_PRELOAD-ing its NVBit tool; rocFuzz
-# compiles it in. -Xclang passes trace-pc-guard to the host and device
-# compiles alike, rocfuzz_dev_rt.h supplies the device callbacks (edge hash,
-# one map update per wavefront), and
-# rocfuzz_host_rt.o merges the device map into AFL's: just before HIP unloads
-# the code object, or at each persistent iteration's end notification. The two
-# --wraps give it those hooks; the hipLaunchKernel one also serializes launches
+# compiles it in. rocfuzz-hipcc passes trace-pc-guard to the host and device
+# compiles alike (-Xclang), force-includes rocfuzz_dev_rt.h (device callbacks:
+# edge hash, one map update per wavefront) with a per-file salt, and keeps the
+# kernel inputs the callback reads (-amdgpu-attributor-enable=0). At link it
+# puts librocfuzz_rt.so ahead of libamdhip64: its hipLaunchKernel and
+# __hipUnregisterFatBinary bind the device map, merge it into AFL's at exit or
+# at each persistent iteration's end notification, and serialize launches
 # (cuFuzz SERIALIZE_GRIDS).
-DEV_COV="-Xclang -fsanitize-coverage-type=3 -Xclang -fsanitize-coverage-trace-pc-guard"
-# The coverage calls are inserted after the AMDGPU attributor has dropped
-# kernel inputs the kernel doesn't use (block/thread ids y and z, the implicit
-# argument pointer). The callback reads them to build the thread id, so keep
-# them all.
-DEV_COV="$DEV_COV -mllvm -amdgpu-attributor-enable=0"
-DEV_COV="$DEV_COV -include $ROOT/src/rocfuzz_cc/afl_macros.h -include $ROOT/src/rocfuzz_cov/rocfuzz_dev_rt.h"
-
-ROCFUZZ_LINK="$ROCFUZZ_HOST_RT $AFL_RT -Wl,--wrap=__hipUnregisterFatBinary -Wl,--wrap=hipLaunchKernel"
-
 for app in sampleApp sampleApp_persistent; do
-    # Per-file salt for the device block ids (see rocfuzz_dev_rt.h).
-    SALT=$(printf '%s' "$app.hip" | cksum | cut -d' ' -f1)
-    hipcc "$app.hip" -O2 --offload-arch="$GPU_ARCH" $DEV_COV -DROCFUZZ_TU_SALT="${SALT}u" \
-        -c -o "oracle_out/$app.o"
-    hipcc "oracle_out/$app.o" -O2 --offload-arch="$GPU_ARCH" $ROCFUZZ_LINK -o "$app.out"
+    "$ROCFUZZ_HIPCC" "$app.hip" -O2 --offload-arch="$GPU_ARCH" -c -o "oracle_out/$app.o"
+    "$ROCFUZZ_HIPCC" "oracle_out/$app.o" -O2 --offload-arch="$GPU_ARCH" -o "$app.out"
 done
 
 export AFL_SKIP_CPUFREQ=1 AFL_NO_AFFINITY=1 CUFUZZ_MAP_SIZE=65536
@@ -346,6 +336,71 @@ if ! COV_PERSISTENT=1 AFL_BENCH_UNTIL_CRASH=1 "$AFL_FUZZ" -x sample.dict -i in/ 
 fi
 check_crashes oracle_out/persistent_sand_out
 
+echo "=== Shared-library target (targets/shlib_test, CMake) ==="
+# The kernel lives in libvecop.so and the harness has no HIP code, so device
+# coverage reaches AFL only if librocfuzz_rt.so's hooks see the library's
+# launches. Built by CMake with rocfuzz-clang++ as the C++ compiler.
+SHLIB="$ROOT/targets/shlib_test"
+if ! command -v cmake >/dev/null 2>&1; then
+    echo "ERROR: cmake not on PATH (pip install cmake in the rocm env)" >&2
+    exit 1
+fi
+rm -rf "$SHLIB/build"
+if ! CXX="$ROCFUZZ_CXX" cmake -S "$SHLIB" -B "$SHLIB/build" -DGPU_ARCH="$GPU_ARCH" \
+        > oracle_out/shlib_cmake.log 2>&1 ||
+   ! cmake --build "$SHLIB/build" >> oracle_out/shlib_cmake.log 2>&1; then
+    echo "ERROR: building targets/shlib_test failed; see targets/sampleApp/oracle_out/shlib_cmake.log" >&2
+    tail -n 30 oracle_out/shlib_cmake.log >&2
+    exit 1
+fi
+HARNESS="$SHLIB/build/harness"
+
+for run in "lib3 test3" "lib3b test3" "lib7 test7"; do
+    set -- $run
+    if ! TOOL_VERBOSE=1 "$AFL_SHOWMAP" -t "$SHOWMAP_T" -o "oracle_out/map.$1" -- "$HARNESS" "$SHLIB/in/$2.txt" \
+            > "oracle_out/shlib_$1.log" 2>&1; then
+        echo "ERROR: afl-showmap failed on shlib_test/build/harness; see targets/sampleApp/oracle_out/shlib_$1.log" >&2
+        tail -n 30 "oracle_out/shlib_$1.log" >&2
+        exit 1
+    fi
+done
+if grep -q "comes after libamdhip64" oracle_out/shlib_lib3.log; then
+    echo "ERROR: librocfuzz_rt.so is not ahead of libamdhip64 in the harness" >&2
+    exit 1
+fi
+LIB_DEV_BYTES=$(sed -n 's/.*device_cov_quan: bytes_set_in_map: \([0-9][0-9]*\).*/\1/p' oracle_out/shlib_lib3.log | tail -n 1)
+if [ -z "$LIB_DEV_BYTES" ] || [ "$LIB_DEV_BYTES" -lt 1 ]; then
+    echo "ERROR: no device coverage from libvecop.so (bytes_set_in_map=${LIB_DEV_BYTES:-unset})" >&2
+    exit 1
+fi
+# Device slots sit in the upper half of the map.
+LIB_DEV_TUPLES=$(awk -F: '$1 >= 32768' oracle_out/map.lib3 | wc -l)
+if [ "$LIB_DEV_TUPLES" -lt 1 ]; then
+    echo "ERROR: libvecop.so's device coverage did not reach AFL's map" >&2
+    exit 1
+fi
+if cmp -s oracle_out/map.lib3 oracle_out/map.lib7; then
+    echo "ERROR: select=3 and select=7 give the same map through libvecop.so" >&2
+    exit 1
+fi
+if ! cmp -s oracle_out/map.lib3 oracle_out/map.lib3b; then
+    echo "ERROR: the same input gave two different maps through libvecop.so" >&2
+    exit 1
+fi
+LIB_HOST_TUPLES=$(awk -F: '$1 < 32768' oracle_out/map.lib3 | wc -l)
+
+if ! "$AFL_FUZZ" -x sample.dict -i "$SHLIB/in" -o oracle_out/shlib_out \
+        -t 1000000 -E 200 "$HARNESS" @@ > oracle_out/afl_shlib.log 2>&1; then
+    echo "ERROR: afl-fuzz failed on shlib_test; see targets/sampleApp/oracle_out/afl_shlib.log" >&2
+    tail -n 30 oracle_out/afl_shlib.log >&2
+    exit 1
+fi
+LIB_EDGES=$(afl_stat oracle_out/shlib_out edges_found)
+if [ -z "$LIB_EDGES" ] || [ "$LIB_EDGES" -le "$LIB_HOST_TUPLES" ]; then
+    echo "ERROR: shlib_test run found ${LIB_EDGES:-no} edges, no more than host coverage ($LIB_HOST_TUPLES)" >&2
+    exit 1
+fi
+
 echo ""
 echo "=== Verification Complete ==="
 echo "FUZZ_OK execs=$EXECS execs_per_sec=$(afl_stat out execs_per_sec)" \
@@ -355,6 +410,9 @@ echo "PERSISTENT_OK execs=$P_EXECS execs_per_sec=$(afl_stat oracle_out/persisten
 echo "SAND_OK execs=$(afl_stat oracle_out/sand_out execs_done)" \
      "saved_crashes=$(afl_stat oracle_out/sand_out saved_crashes)" \
      "first_crash_ms=$(first_crash_ms oracle_out/sand_out)"
+echo "SHLIB_OK device_bytes=$LIB_DEV_BYTES host_tuples=$LIB_HOST_TUPLES" \
+     "execs=$(afl_stat oracle_out/shlib_out execs_done) edges=$LIB_EDGES" \
+     "stability=$(afl_stat oracle_out/shlib_out stability) corpus=$(afl_stat oracle_out/shlib_out corpus_count)"
 echo "SAND_PERSISTENT_OK execs=$(afl_stat oracle_out/persistent_sand_out execs_done)" \
      "saved_crashes=$(afl_stat oracle_out/persistent_sand_out saved_crashes)" \
      "first_crash_ms=$(first_crash_ms oracle_out/persistent_sand_out)" \

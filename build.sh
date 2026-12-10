@@ -29,11 +29,19 @@ fi
 make clean
 LLVM_CONFIG="$LLVM_CONFIG" make -j"$(nproc)"
 
-echo "=== Step 2: Building rocFuzz coverage runtime ==="
-# Replaces cuFuzz's NVBit tool. Built without coverage, so it adds no edges
-# of its own to the target's map.
+echo "=== Step 2: Building rocFuzz coverage runtime and compiler wrapper ==="
+# librocfuzz_rt.so replaces cuFuzz's NVBit tool. Built without coverage, so
+# it adds no edges of its own to the target's map.
 cd "$ROOT/src/rocfuzz_cov"
-hipcc -O2 -I"$ROOT/Tools/AFLplusplus/include" -c rocfuzz_host_rt.cpp -o rocfuzz_host_rt.o
+hipcc -O2 -fPIC -shared -I"$ROOT/Tools/AFLplusplus/include" rocfuzz_host_rt.cpp -ldl \
+    -o librocfuzz_rt.so
+# rocfuzz-cc: the afl-cc counterpart, called as rocfuzz-hipcc, rocfuzz-clang++
+# or rocfuzz-clang. The checkout path is compiled in (ROCFUZZ_PATH overrides).
+cd "$ROOT/src/rocfuzz_cc"
+cc -O2 -Wall -DROCFUZZ_ROOT="\"$ROOT\"" rocfuzz-cc.c -o rocfuzz-cc
+for name in rocfuzz-hipcc rocfuzz-clang++ rocfuzz-clang; do
+    ln -sf rocfuzz-cc "$name"
+done
 
 echo "=== Step 3: Building memory oracles ==="
 # librocfuzz_guard.so: guard-page allocator, LD_PRELOADed into the vanilla app

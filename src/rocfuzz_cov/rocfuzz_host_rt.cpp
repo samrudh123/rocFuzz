@@ -21,13 +21,21 @@
  */
 
 /*
- * rocFuzz host coverage runtime. Collects the device coverage maps that
- * rocfuzz_dev_rt.h places in each translation unit and merges them into AFL's
- * coverage map. Replaces cuFuzz's nvbit_tool_init and nvbit_at_ctx_term.
- * Built once by build.sh, without coverage instrumentation.
+ * rocFuzz host coverage runtime. Owns the process-wide device coverage map
+ * and prev array, points every instrumented translation unit
+ * (rocfuzz_dev_rt.h) at them, and merges the map into AFL's coverage map.
+ * Replaces cuFuzz's nvbit_tool_init and nvbit_at_ctx_term.
+ *
+ * Built by build.sh as librocfuzz_rt.so, without coverage instrumentation.
+ * It defines hipLaunchKernel and __hipUnregisterFatBinary itself and forwards
+ * to HIP's, so calls from the executable and from every shared library pass
+ * through it, the way cuFuzz's AFL_PRELOAD'ed NVBit tool sees every module.
+ * That needs it ahead of libamdhip64 in symbol lookup: linked before it (the
+ * rocfuzz-cc wrapper does this) or LD_PRELOAD'ed.
  */
 
 #include <hip/hip_runtime.h>
+#include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,28 +44,69 @@
 #define XXH_INLINE_ALL
 #include "xxhash.h" /* AFL++'s copy; cuFuzz links -lxxhash */
 
-#define MAP_SIZE 65536        /* must match ROCFUZZ_MAP_SIZE */
+#include "rocfuzz_config.h"
+
+#define MAP_SIZE ROCFUZZ_MAP_SIZE
 #define HASH_CONST 0xa5b35705 /* cuFuzz's */
-#define MAX_MAPS 1024
+#define MAX_MAPS 1024         /* per-block profiles (rocfuzz_table.py) */
 
-/* AFL's coverage map, already attached by afl-compiler-rt.o. cuFuzz attaches
-   the same segment itself with shmat(__AFL_SHM_ID) (cufuzz_cov.cu:150-155). */
-extern "C" uint8_t *__afl_area_ptr;
+/* AFL's coverage map, already attached by afl-compiler-rt.o in the
+   executable. cuFuzz attaches the same segment itself with
+   shmat(__AFL_SHM_ID) (cufuzz_cov.cu:150-155). Weak, so binaries without
+   AFL's runtime (CMake's test programs, say) still load; device coverage is
+   then dropped. */
+extern "C" __attribute__((weak)) uint8_t *__afl_area_ptr;
 
-/* One device map and prev array per instrumented translation unit. */
-static const void *maps[MAX_MAPS], *prevs[MAX_MAPS];
-static size_t prev_bytes[MAX_MAPS];
-static int n_maps;
+/* The process-wide device buffers (cuFuzz: exec_cov_bb, prev_cov_bb). */
+static uint32_t *dev_map;
+static uint16_t *dev_prev;
 
-extern "C" void rocfuzz_register_map(const void *map_symbol, const void *prev_symbol,
-                                     size_t prev_size) {
-  if (n_maps < MAX_MAPS) {
-    maps[n_maps] = map_symbol;
-    prevs[n_maps] = prev_symbol;
-    prev_bytes[n_maps++] = prev_size;
-  } else {
-    fprintf(stderr, "ROCFUZZ_COV: more than %d instrumented translation units; "
-                    "ignoring the rest\n", MAX_MAPS);
+/* Each instrumented translation unit's two device pointer variables, in
+   registration order; units before n_bound already point at the buffers.
+   Grows, so libraries loaded later with dlopen register too. */
+struct TuPointers {
+  const void *map_ptr_symbol, *prev_ptr_symbol;
+};
+static TuPointers *tus;
+static int n_tus, cap_tus, n_bound;
+
+extern "C" void rocfuzz_register_tu(const void *map_ptr_symbol, const void *prev_ptr_symbol) {
+  if (n_tus == cap_tus) {
+    int cap = cap_tus ? 2 * cap_tus : 256;
+    TuPointers *grown = (TuPointers *)realloc(tus, cap * sizeof(TuPointers));
+    if (!grown) {
+      fprintf(stderr, "ROCFUZZ_COV: out of memory registering a translation unit\n");
+      return;
+    }
+    tus = grown;
+    cap_tus = cap;
+  }
+  tus[n_tus++] = {map_ptr_symbol, prev_ptr_symbol};
+}
+
+/* Allocates the buffers on first use and points every newly registered unit
+   at them. Runs before each launch; after the first, it costs one compare
+   unless a library has been loaded since. */
+static void bind_pending_tus(void) {
+  if (n_bound == n_tus) return;
+  if (!dev_map) {
+    if (hipMalloc((void **)&dev_map, MAP_SIZE * sizeof(uint32_t)) != hipSuccess ||
+        hipMalloc((void **)&dev_prev, ROCFUZZ_MAX_THREADS * sizeof(uint16_t)) != hipSuccess) {
+      fprintf(stderr, "ROCFUZZ_COV: cannot allocate the device coverage buffers\n");
+      dev_map = NULL;
+      n_bound = n_tus; /* don't retry on every launch */
+      return;
+    }
+    (void)hipMemset(dev_map, 0, MAP_SIZE * sizeof(uint32_t));
+    (void)hipMemset(dev_prev, 0, ROCFUZZ_MAX_THREADS * sizeof(uint16_t));
+  }
+  for (; n_bound < n_tus; n_bound++) {
+    if (hipMemcpyToSymbol(tus[n_bound].map_ptr_symbol, &dev_map, sizeof(dev_map)) !=
+            hipSuccess ||
+        hipMemcpyToSymbol(tus[n_bound].prev_ptr_symbol, &dev_prev, sizeof(dev_prev)) !=
+            hipSuccess)
+      fprintf(stderr, "ROCFUZZ_COV: cannot bind translation unit %d; it records no coverage\n",
+              n_bound);
   }
 }
 
@@ -93,6 +142,7 @@ extern "C" void rocfuzz_register_bb_profile(const void *warps_symbol,
 static int afl_map_big_enough(void) {
   const char *forced = getenv("CUFUZZ_MAP_SIZE");
   static int warned;
+  if (&__afl_area_ptr == NULL || __afl_area_ptr == NULL) return 0; /* no AFL runtime */
   if (!getenv("__AFL_SHM_ID") || (forced && atoi(forced) >= MAP_SIZE)) return 1;
   if (!warned++)  /* called twice per iteration in persistent mode */
     fprintf(stderr, "ROCFUZZ_COV: running under AFL without CUFUZZ_MAP_SIZE>=%d; "
@@ -186,8 +236,7 @@ void quantize_device_map(void *out_quantized, void *in_dev){
 
 }
 
-static uint32_t exec_cov_bb[MAP_SIZE]; /* sum of every translation unit's map */
-static uint32_t tu_map[MAP_SIZE];
+static uint32_t exec_cov_bb[MAP_SIZE]; /* host copy of dev_map */
 static uint8_t exec_cov_bb_quantized[MAP_SIZE];
 static uint8_t merged_cov[MAP_SIZE];
 
@@ -197,14 +246,12 @@ static void merge_device_coverage(void) {
   int verbose = v && atoi(v);
 
   memset(exec_cov_bb, 0, sizeof(exec_cov_bb));  /* runs once per iteration in persistent mode */
-  for (int m = 0; m < n_maps; m++) {
-    hipError_t err = hipMemcpyFromSymbol(tu_map, maps[m], sizeof(tu_map));
+  if (dev_map) {  /* null if no kernel was launched */
+    hipError_t err = hipMemcpy(exec_cov_bb, dev_map, sizeof(exec_cov_bb), hipMemcpyDeviceToHost);
     if (err != hipSuccess) {
-      fprintf(stderr, "ROCFUZZ_COV: reading device map %d failed: %s\n", m,
-              hipGetErrorString(err));
-      continue;
+      fprintf(stderr, "ROCFUZZ_COV: reading the device map failed: %s\n", hipGetErrorString(err));
+      memset(exec_cov_bb, 0, sizeof(exec_cov_bb));
     }
-    for (int ix = 0; ix < MAP_SIZE; ix++) exec_cov_bb[ix] += tu_map[ix];
   }
 
   quantize_device_map(exec_cov_bb_quantized, exec_cov_bb);
@@ -223,31 +270,39 @@ static void merge_device_coverage(void) {
   memcpy(__afl_area_ptr, merged_cov, MAP_SIZE);
 }
 
-/* Zero every translation unit's device map and prev array. cuFuzz clears
-   prev at the start of an iteration (reset_prev_cov_bb) and the map at the
-   end; clearing both at the start also drops kernels that ran before the
-   first iteration. */
+/* Zero the device map and prev array. cuFuzz clears prev at the start of an
+   iteration (reset_prev_cov_bb) and the map at the end; clearing both at the
+   start also drops kernels that ran before the first iteration. */
 static void clear_device_state(void) {
-  void *p;
-  for (int m = 0; m < n_maps; m++) {
-    if (hipGetSymbolAddress(&p, maps[m]) == hipSuccess)
-      (void)hipMemset(p, 0, MAP_SIZE * sizeof(uint32_t));
-    if (hipGetSymbolAddress(&p, prevs[m]) == hipSuccess)
-      (void)hipMemset(p, 0, prev_bytes[m]);
-  }
+  if (!dev_map) return;
+  (void)hipMemset(dev_map, 0, MAP_SIZE * sizeof(uint32_t));
+  (void)hipMemset(dev_prev, 0, ROCFUZZ_MAX_THREADS * sizeof(uint16_t));
 }
 
 #define MAGIC_VALUE_START 1234 /* cuFuzz cufuzz_cov.cu:54-55 */
 #define MAGIC_VALUE_END   5678
 
-/* Linked with -Wl,--wrap=hipLaunchKernel, which every <<<>>> and
-   hipLaunchKernelGGL launch calls. Launches through hipModuleLaunchKernel,
-   hipExtLaunchKernel or the cooperative APIs bypass it. cuFuzz:
-   nvbit_at_cuda_event (cufuzz_cov.cu:339-445). */
-extern "C" hipError_t __real_hipLaunchKernel(const void *f, dim3 grid, dim3 block,
-                                             void **args, size_t shmem, hipStream_t stream);
-extern "C" hipError_t __wrap_hipLaunchKernel(const void *f, dim3 grid, dim3 block,
-                                             void **args, size_t shmem, hipStream_t stream) {
+/* HIP's own definition of a function this library overrides. */
+static void *real_hip(const char *name) {
+  void *f = dlvsym(RTLD_NEXT, name, "hip_4.2");
+  if (!f) f = dlsym(RTLD_NEXT, name);
+  if (!f) {
+    fprintf(stderr, "ROCFUZZ_COV: cannot find HIP's %s\n", name);
+    abort();
+  }
+  return f;
+}
+
+/* Every <<<>>> and hipLaunchKernelGGL launch calls this, from any module.
+   Launches through hipModuleLaunchKernel, hipExtLaunchKernel or the
+   cooperative APIs bypass it. cuFuzz: nvbit_at_cuda_event
+   (cufuzz_cov.cu:339-445). */
+extern "C" __attribute__((visibility("hidden")))
+hipError_t rocfuzz_launch_hook(const void *f, dim3 grid, dim3 block, void **args, size_t shmem,
+                               hipStream_t stream) {
+  typedef hipError_t (*launch_fn)(const void *, dim3, dim3, void **, size_t, hipStream_t);
+  static launch_fn real_launch = (launch_fn)real_hip("hipLaunchKernel");
+  bind_pending_tus();
   int start = 0;
   if (grid.x == 1 && grid.y == 1 && grid.z == 1 && block.x == 1 && block.y == 1 &&
       block.z == 1 && args) {
@@ -272,7 +327,7 @@ extern "C" hipError_t __wrap_hipLaunchKernel(const void *f, dim3 grid, dim3 bloc
       }
     }
   }
-  hipError_t err = __real_hipLaunchKernel(f, grid, block, args, shmem, stream);
+  hipError_t err = real_launch(f, grid, block, args, shmem, stream);
   /* Reset only after the start kernel itself has run: it is instrumented
      like any other kernel (NVBit skips it), and its block would otherwise
      land in the map and in thread 0's prev. */
@@ -297,6 +352,9 @@ extern "C" hipError_t __wrap_hipLaunchKernel(const void *f, dim3 grid, dim3 bloc
   if (serialize) (void)hipDeviceSynchronize();
   return err;
 }
+extern "C" hipError_t hipLaunchKernel(const void *f, dim3 grid, dim3 block, void **args,
+                                      size_t shmem, hipStream_t stream)
+    __attribute__((alias("rocfuzz_launch_hook")));
 
 /* Prints the per-block counters, one line per block that ran:
    ROCFUZZ_BB: tu <n> block <guard number> warps <w> lanes <l>. */
@@ -315,17 +373,28 @@ static void dump_bb_profile(void) {
   }
 }
 
-/* Linked with -Wl,--wrap=__hipUnregisterFatBinary. HIP's generated module
-   destructor calls this to unload each code object; an atexit() handler
-   would run after that and could no longer read the maps. Merge before the
-   first one is unloaded. */
-extern "C" void __real___hipUnregisterFatBinary(void **modules);
-extern "C" void __wrap___hipUnregisterFatBinary(void **modules) {
+/* HIP's generated module destructors call this to unload each code object,
+   at exit or on dlclose. An atexit() handler would run after them, when the
+   per-unit profile arrays are gone. Merge before the first one is unloaded;
+   kernels launched after a mid-run dlclose are therefore not counted. */
+extern "C" void __hipUnregisterFatBinary(void **modules) {
+  typedef void (*unregister_fn)(void **);
+  static unregister_fn real_unregister = (unregister_fn)real_hip("__hipUnregisterFatBinary");
   static int done;
   if (!done) {
     done = 1;
     if (!cov_persistent()) merge_device_coverage();  /* cufuzz_cov.cu:507 */
     dump_bb_profile();
   }
-  __real___hipUnregisterFatBinary(modules);
+  real_unregister(modules);
+}
+
+/* The hooks only work if symbol lookup finds them before libamdhip64. Say so
+   once at start-up instead of silently recording no device coverage. */
+__attribute__((constructor)) static void rocfuzz_check_hook_order(void) {
+  /* &hipLaunchKernel would itself resolve through symbol lookup; compare
+     with the hidden name of this library's definition. */
+  if (dlsym(RTLD_DEFAULT, "hipLaunchKernel") != (void *)&rocfuzz_launch_hook)
+    fprintf(stderr, "ROCFUZZ_COV: librocfuzz_rt.so comes after libamdhip64 in symbol "
+                    "lookup; link it first or LD_PRELOAD it. No device coverage.\n");
 }

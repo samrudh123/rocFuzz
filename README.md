@@ -1,5 +1,41 @@
 rocFuzz
 
+## Building a project with coverage
+
+`./build.sh` builds `src/rocfuzz_cc/rocfuzz-cc`, rocFuzz's counterpart of
+AFL++'s `afl-cc`. Use it through one of its names in place of the compiler:
+
+| Name | Runs |
+|---|---|
+| `rocfuzz-hipcc` | `hipcc` (or `$ROCFUZZ_HIPCC`) |
+| `rocfuzz-clang++` | `amdclang++` (or `$ROCFUZZ_CXX`) |
+| `rocfuzz-clang` | `amdclang` (or `$ROCFUZZ_CC`) |
+
+Compiles get host and device coverage, the AFL macros and the device runtime
+header (`src/rocfuzz_cov/rocfuzz_dev_rt.h`). Links get
+`src/rocfuzz_cov/librocfuzz_rt.so`, placed ahead of `libamdhip64` so its
+`hipLaunchKernel` and `__hipUnregisterFatBinary` see launches from every
+module; executables also get AFL++'s runtime. For CMake:
+
+```bash
+CXX=/path/to/rocFuzz/src/rocfuzz_cc/rocfuzz-clang++ cmake -S . -B build
+```
+
+`targets/shlib_test` is a small example: the kernel is in a shared library
+and the harness has no HIP code.
+
+| Variable | Effect |
+|---|---|
+| `ROCFUZZ_CC_HOST_ONLY=1` | host coverage only |
+| `ROCFUZZ_CC_DISABLE=1` | run the real compiler unchanged |
+| `ROCFUZZ_CC_VERBOSE=1` | print the final command |
+| `ROCFUZZ_PATH` | rocFuzz checkout, if it moved after `build.sh` |
+
+Not supported yet: `-fgpu-rdc` (the device link fails with a duplicate
+`__sanitizer_cov_trace_pc_guard`), and kernels that are not compiled from
+source by this wrapper (Tensile `.hsaco`, hipRTC) or launched through
+`hipModuleLaunchKernel`/`hipExtLaunchKernel`.
+
 ## Sanitizer mode (SAND)
 
 As in cuFuzz, the fuzzed binary collects coverage, and AFL++ SAND runs memory

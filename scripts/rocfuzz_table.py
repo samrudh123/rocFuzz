@@ -69,8 +69,8 @@ def coverage_flags(root, salt):
 def build(src, build_dir, arch, root, salt):
     """-> (binary, device IR path). Both builds use -g so lines can be mapped."""
     afl = os.path.join(root, "Tools/AFLplusplus")
-    host_rt = os.path.join(root, "src/rocfuzz_cov/rocfuzz_host_rt.o")
-    for p in (host_rt, os.path.join(afl, "afl-compiler-rt.o")):
+    rt_dir = os.path.join(root, "src/rocfuzz_cov")
+    for p in (os.path.join(rt_dir, "librocfuzz_rt.so"), os.path.join(afl, "afl-compiler-rt.o")):
         if not os.path.exists(p):
             sys.exit(f"{p} not found; run build.sh in {root}")
     base = os.path.join(build_dir, os.path.splitext(os.path.basename(src))[0])
@@ -79,10 +79,13 @@ def build(src, build_dir, arch, root, salt):
     # hipcc puts -x hip before every input, so compile and link separately
     subprocess.run(["hipcc", src, *common, "-c", "-o", base + ".o"], check=True,
                    stderr=subprocess.DEVNULL)
-    subprocess.run(["hipcc", base + ".o", "-O2", f"--offload-arch={arch}", host_rt,
+    # librocfuzz_rt.so first, so its HIP hooks come before libamdhip64's.
+    # (Not built with rocfuzz-hipcc: the salt here must be the one this
+    # script maps block ids with.)
+    subprocess.run(["hipcc", f"-L{rt_dir}", "-lrocfuzz_rt", f"-Wl,-rpath,{rt_dir}",
+                    base + ".o", "-O2", f"--offload-arch={arch}",
                     os.path.join(afl, "afl-compiler-rt.o"), "-ldl",
-                    f"-Wl,--dynamic-list={afl}/dynamic_list.txt",
-                    "-Wl,--wrap=__hipUnregisterFatBinary", "-o", base], check=True)
+                    f"-Wl,--dynamic-list={afl}/dynamic_list.txt", "-o", base], check=True)
     ir = base + ".dev.ll"
     subprocess.run(["hipcc", src, *common, "--offload-device-only", "-S", "-emit-llvm",
                     "-o", ir], check=True, stderr=subprocess.DEVNULL)

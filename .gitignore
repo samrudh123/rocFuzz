@@ -33,3 +33,11 @@ targets/sampleApp/.cur_input
 
 # Output of scripts/rocfuzz_table.py
 rocfuzz_report_*/
+
+# Built by build.sh: the compiler wrapper and its names
+src/rocfuzz_cc/rocfuzz-cc
+src/rocfuzz_cc/rocfuzz-hipcc
+src/rocfuzz_cc/rocfuzz-clang++
+src/rocfuzz_cc/rocfuzz-clang
+# CMake build of the shared-library test target
+targets/shlib_test/build/
