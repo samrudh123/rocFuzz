@@ -27,6 +27,7 @@ and the harness has no HIP code.
 | Variable | Effect |
 |---|---|
 | `ROCFUZZ_CC_HOST_ONLY=1` | host coverage only |
+| `ROCFUZZ_CC_CMPLOG=1` | build the CmpLog binary (see below) |
 | `ROCFUZZ_CC_DISABLE=1` | run the real compiler unchanged |
 | `ROCFUZZ_CC_VERBOSE=1` | print the final command |
 | `ROCFUZZ_PATH` | rocFuzz checkout, if it moved after `build.sh` |
@@ -35,6 +36,42 @@ Not supported yet: `-fgpu-rdc` (the device link fails with a duplicate
 `__sanitizer_cov_trace_pc_guard`), and kernels that are not compiled from
 source by this wrapper (Tensile `.hsaco`, hipRTC) or launched through
 `hipModuleLaunchKernel`/`hipExtLaunchKernel`.
+
+## CmpLog
+
+AFL++'s CmpLog records both operands of each comparison, so `afl-fuzz` can
+write the expected value into the input instead of guessing it. rocFuzz adds
+it for device code too; cuFuzz has no CmpLog. Build a second binary with
+`ROCFUZZ_CC_CMPLOG=1` and give it to `afl-fuzz -c`:
+
+```bash
+ROCFUZZ_CC_CMPLOG=1 rocfuzz-hipcc app.hip -O2 --offload-arch=$GPU_ARCH -c -o app-cmplog.o
+ROCFUZZ_CC_CMPLOG=1 rocfuzz-hipcc app-cmplog.o --offload-arch=$GPU_ARCH -o app-cmplog.out
+CUFUZZ_MAP_SIZE=65536 afl-fuzz -i in -o out -c ./app-cmplog.out -- ./app.out @@
+```
+
+Device comparisons go to a table in GPU memory (`rocfuzz_dev_rt.h`) that
+`librocfuzz_rt.so` copies into AFL++'s CmpLog map at exit, or at each
+persistent iteration's end. Host comparisons go straight to AFL++'s runtime.
+`TOOL_VERBOSE=1` prints the device entries (`ROCFUZZ_CMP: ...`).
+
+To keep the entries the same from run to run, which `afl-fuzz` relies on:
+
+- Only the first 1024 threads of a launch record comparisons
+  (`ROCFUZZ_CMP_THREADS` in `src/rocfuzz_cov/rocfuzz_config.h`). A comparison
+  every thread makes is fully covered; one on per-thread data is seen only for
+  those threads.
+- Equal (site, operands) are kept once, and each site keeps the 32 entries
+  from the lowest thread ids, as AFL++ keeps 32 per site.
+- The table holds 65536 distinct entries (`ROCFUZZ_CMP_ENTRIES`). If it fills,
+  a warning is printed and entries past that can vary between runs.
+
+Not covered: `strcmp`/`memcmp`-style routines (AFL++'s own LLVM pass handles
+those on the host, but can't be loaded into ROCm's clang). For numbers parsed
+from text, such as sampleApp's `atoi`, AFL++ only tries text forms of the
+value at CmpLog level 3 with transforms (`-l 3T`; not tested here).
+`targets/cmplog_test` is the example `verify_build.sh` runs: it needs two
+magic values that random mutation can't find.
 
 ## Sanitizer mode (SAND)
 

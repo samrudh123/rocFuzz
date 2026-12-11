@@ -41,3 +41,5 @@ src/rocfuzz_cc/rocfuzz-clang++
 src/rocfuzz_cc/rocfuzz-clang
 # CMake build of the shared-library test target
 targets/shlib_test/build/
+# verify_build.sh output for the CmpLog test target
+targets/cmplog_test/out/

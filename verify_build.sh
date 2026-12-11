@@ -401,6 +401,97 @@ if [ -z "$LIB_EDGES" ] || [ "$LIB_EDGES" -le "$LIB_HOST_TUPLES" ]; then
     exit 1
 fi
 
+echo "=== CmpLog (targets/cmplog_test) ==="
+# Device CmpLog, beyond cuFuzz (which has none). rocfuzz-hipcc with
+# ROCFUZZ_CC_CMPLOG=1 adds trace-cmp; rocfuzz_dev_rt.h records both operands
+# of each device comparison and librocfuzz_rt.so copies them into AFL's
+# __afl_cmp_map, which afl-fuzz -c reads. magic.hip needs two magic values
+# (4 and 8 bytes) that random mutation can't guess.
+CMP="$ROOT/targets/cmplog_test"
+rm -rf "$CMP/out"
+mkdir -p "$CMP/out"
+"$ROCFUZZ_HIPCC" "$CMP/magic.hip" -O2 --offload-arch="$GPU_ARCH" -c -o "$CMP/out/magic.o"
+"$ROCFUZZ_HIPCC" "$CMP/out/magic.o" -O2 --offload-arch="$GPU_ARCH" -o "$CMP/out/magic.out"
+ROCFUZZ_CC_CMPLOG=1 "$ROCFUZZ_HIPCC" "$CMP/magic.hip" -O2 --offload-arch="$GPU_ARCH" \
+    -c -o "$CMP/out/magic-cmplog.o"
+ROCFUZZ_CC_CMPLOG=1 "$ROCFUZZ_HIPCC" "$CMP/out/magic-cmplog.o" -O2 --offload-arch="$GPU_ARCH" \
+    -o "$CMP/out/magic-cmplog.out"
+
+# The device records must show the constant against the seed's bytes, and be
+# the same on every run (entries come from fixed threads, not arrival order).
+for r in 1 2; do
+    if ! TOOL_VERBOSE=1 "$CMP/out/magic-cmplog.out" "$CMP/in/seed.bin" > "$CMP/out/cmp_$r.log" 2>&1; then
+        echo "ERROR: magic-cmplog.out failed; see targets/cmplog_test/out/cmp_$r.log" >&2
+        exit 1
+    fi
+    grep '^ROCFUZZ_CMP: site' "$CMP/out/cmp_$r.log" > "$CMP/out/cmp_$r.txt" || true
+done
+if ! grep -q "cmp shape 3 v0 0x5afec0de v1 0x41414141 " "$CMP/out/cmp_1.txt"; then
+    echo "ERROR: no device record of 0x5afec0de against the seed; see targets/cmplog_test/out/cmp_1.log" >&2
+    exit 1
+fi
+if ! cmp -s "$CMP/out/cmp_1.txt" "$CMP/out/cmp_2.txt"; then
+    echo "ERROR: the same input gave different device comparison records" >&2
+    exit 1
+fi
+if TOOL_VERBOSE=1 "$CMP/out/magic.out" "$CMP/in/seed.bin" 2>&1 | grep -q "ROCFUZZ_CMP"; then
+    echo "ERROR: the build without ROCFUZZ_CC_CMPLOG records comparisons" >&2
+    exit 1
+fi
+CMP_ENTRIES=$(wc -l < "$CMP/out/cmp_1.txt")
+
+# Persistent mode merges at each iteration's end notification instead of at
+# exit. sampleApp compares select with each case constant on the device.
+ROCFUZZ_CC_CMPLOG=1 "$ROCFUZZ_HIPCC" sampleApp_persistent.hip -O2 --offload-arch="$GPU_ARCH" \
+    -c -o oracle_out/sampleApp_persistent-cmplog.o
+ROCFUZZ_CC_CMPLOG=1 "$ROCFUZZ_HIPCC" oracle_out/sampleApp_persistent-cmplog.o -O2 \
+    --offload-arch="$GPU_ARCH" -o oracle_out/sampleApp_persistent-cmplog.out
+if ! printf '3' | COV_PERSISTENT=1 TOOL_VERBOSE=1 oracle_out/sampleApp_persistent-cmplog.out \
+        > oracle_out/persistent_cmp3.log 2>&1 ||
+   ! grep -Eq "^ROCFUZZ_CMP: site .* (v0 0x3 v1 0x6|v0 0x6 v1 0x3) " oracle_out/persistent_cmp3.log; then
+    echo "ERROR: no device record of select=3 against 6 in persistent mode; see targets/sampleApp/oracle_out/persistent_cmp3.log" >&2
+    exit 1
+fi
+if ! COV_PERSISTENT=1 "$AFL_FUZZ" -x sample.dict -i in/ -o oracle_out/persistent_cmplog_out \
+        -c oracle_out/sampleApp_persistent-cmplog.out \
+        -t 1000000 -E 400 ./sampleApp_persistent.out @@ > oracle_out/afl_persistent_cmplog.log 2>&1 ||
+   ! grep -q "CMPLOG forkserver successfully started" oracle_out/afl_persistent_cmplog.log; then
+    echo "ERROR: afl-fuzz -c failed on sampleApp_persistent; see targets/sampleApp/oracle_out/afl_persistent_cmplog.log" >&2
+    tail -n 30 oracle_out/afl_persistent_cmplog.log >&2
+    exit 1
+fi
+
+# Control: without -c, 60 s must not find the crash.
+if ! "$AFL_FUZZ" -i "$CMP/in" -o "$CMP/out/nocmplog_out" -t 1000000 -V 60 \
+        "$CMP/out/magic.out" @@ > "$CMP/out/afl_nocmplog.log" 2>&1; then
+    echo "ERROR: afl-fuzz failed on magic.out; see targets/cmplog_test/out/afl_nocmplog.log" >&2
+    tail -n 30 "$CMP/out/afl_nocmplog.log" >&2
+    exit 1
+fi
+NOCMP_CRASHES=$(afl_stat "$CMP/out/nocmplog_out" saved_crashes)
+if [ "${NOCMP_CRASHES:-0}" -ne 0 ]; then
+    echo "ERROR: magic.out crashed without CmpLog; the test no longer needs CmpLog" >&2
+    exit 1
+fi
+
+# With -c: stops at the first crash, or after 300 s.
+if ! AFL_BENCH_UNTIL_CRASH=1 "$AFL_FUZZ" -i "$CMP/in" -o "$CMP/out/cmplog_out" \
+        -c "$CMP/out/magic-cmplog.out" -t 1000000 -V 300 \
+        "$CMP/out/magic.out" @@ > "$CMP/out/afl_cmplog.log" 2>&1; then
+    echo "ERROR: afl-fuzz -c failed on magic.out; see targets/cmplog_test/out/afl_cmplog.log" >&2
+    tail -n 30 "$CMP/out/afl_cmplog.log" >&2
+    exit 1
+fi
+CMP_CRASH=$(ls "$CMP/out/cmplog_out/default/crashes"/id* 2>/dev/null | head -n 1)
+if [ -z "$CMP_CRASH" ]; then
+    echo "ERROR: afl-fuzz -c did not solve magic.out in 300 s; see targets/cmplog_test/out/afl_cmplog.log" >&2
+    exit 1
+fi
+if [ "$(head -c 12 "$CMP_CRASH" | od -An -tx1 | tr -d ' \n')" != "dec0fe5aefcdab8967452301" ]; then
+    echo "ERROR: saved crash $CMP_CRASH does not start with the two magic values" >&2
+    exit 1
+fi
+
 echo ""
 echo "=== Verification Complete ==="
 echo "FUZZ_OK execs=$EXECS execs_per_sec=$(afl_stat out execs_per_sec)" \
@@ -417,3 +508,9 @@ echo "SAND_PERSISTENT_OK execs=$(afl_stat oracle_out/persistent_sand_out execs_d
      "saved_crashes=$(afl_stat oracle_out/persistent_sand_out saved_crashes)" \
      "first_crash_ms=$(first_crash_ms oracle_out/persistent_sand_out)" \
      "stability=$(afl_stat oracle_out/persistent_sand_out stability)"
+echo "CMPLOG_OK device_entries=$CMP_ENTRIES" \
+     "execs=$(afl_stat "$CMP/out/cmplog_out" execs_done)" \
+     "first_crash_ms=$(first_crash_ms "$CMP/out/cmplog_out")" \
+     "without_cmplog: execs=$(afl_stat "$CMP/out/nocmplog_out" execs_done) crashes=$NOCMP_CRASHES" \
+     "persistent_cmplog: execs=$(afl_stat oracle_out/persistent_cmplog_out execs_done)" \
+     "stability=$(afl_stat oracle_out/persistent_cmplog_out stability)"

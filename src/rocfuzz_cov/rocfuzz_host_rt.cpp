@@ -24,7 +24,9 @@
  * rocFuzz host coverage runtime. Owns the process-wide device coverage map
  * and prev array, points every instrumented translation unit
  * (rocfuzz_dev_rt.h) at them, and merges the map into AFL's coverage map.
- * Replaces cuFuzz's nvbit_tool_init and nvbit_at_ctx_term.
+ * Replaces cuFuzz's nvbit_tool_init and nvbit_at_ctx_term. In CmpLog builds
+ * it also owns the device comparison table and copies it into AFL's
+ * __afl_cmp_map.
  *
  * Built by build.sh as librocfuzz_rt.so, without coverage instrumentation.
  * It defines hipLaunchKernel and __hipUnregisterFatBinary itself and forwards
@@ -40,6 +42,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* AFL's CmpLog map layout and helpers, from the AFL++ this is built against
+   (build.sh passes -I Tools/AFLplusplus/include). Its config.h also defines
+   MAP_SIZE and HASH_CONST, redefined below. */
+#include "cmplog.h"
+#undef MAP_SIZE
+#undef HASH_CONST
 
 #define XXH_INLINE_ALL
 #include "xxhash.h" /* AFL++'s copy; cuFuzz links -lxxhash */
@@ -57,15 +66,25 @@
    then dropped. */
 extern "C" __attribute__((weak)) uint8_t *__afl_area_ptr;
 
+/* AFL's CmpLog map. afl-compiler-rt.o attaches it only in the binary given
+   to afl-fuzz -c; it is null otherwise. rocfuzz-cc exports it from the
+   executable (--export-dynamic-symbol), since AFL's dynamic list doesn't. */
+extern "C" __attribute__((weak)) struct cmp_map *__afl_cmp_map;
+
 /* The process-wide device buffers (cuFuzz: exec_cov_bb, prev_cov_bb). */
 static uint32_t *dev_map;
 static uint16_t *dev_prev;
+/* CmpLog builds only: comparison table and per-thread comparison counters. */
+static struct rocfuzz_cmp_table *dev_cmp;
+static uint32_t *dev_cmpseq;
 
-/* Each instrumented translation unit's two device pointer variables, in
+/* Each instrumented translation unit's device pointer variables, in
    registration order; units before n_bound already point at the buffers.
-   Grows, so libraries loaded later with dlopen register too. */
+   Grows, so libraries loaded later with dlopen register too. The CmpLog
+   pair is null for units built without ROCFUZZ_CMPLOG. */
 struct TuPointers {
   const void *map_ptr_symbol, *prev_ptr_symbol;
+  const void *cmp_ptr_symbol, *cmpseq_ptr_symbol;
 };
 static TuPointers *tus;
 static int n_tus, cap_tus, n_bound;
@@ -81,7 +100,31 @@ extern "C" void rocfuzz_register_tu(const void *map_ptr_symbol, const void *prev
     tus = grown;
     cap_tus = cap;
   }
-  tus[n_tus++] = {map_ptr_symbol, prev_ptr_symbol};
+  tus[n_tus++] = {map_ptr_symbol, prev_ptr_symbol, NULL, NULL};
+}
+
+extern "C" void rocfuzz_register_cmp(const void *table_ptr_symbol, const void *seq_ptr_symbol) {
+  if (n_tus == 0) return; /* rocfuzz_register_tu failed */
+  tus[n_tus - 1].cmp_ptr_symbol = table_ptr_symbol;
+  tus[n_tus - 1].cmpseq_ptr_symbol = seq_ptr_symbol;
+}
+
+/* Allocates the CmpLog buffers the first time a CmpLog unit is bound.
+   Returns 0 if they can't be had; that unit then records no comparisons. */
+static int alloc_cmp_buffers(void) {
+  static int failed;
+  if (dev_cmp) return 1;
+  if (failed) return 0;
+  if (hipMalloc((void **)&dev_cmp, sizeof(struct rocfuzz_cmp_table)) != hipSuccess ||
+      hipMalloc((void **)&dev_cmpseq, ROCFUZZ_CMP_THREADS * sizeof(uint32_t)) != hipSuccess) {
+    fprintf(stderr, "ROCFUZZ_CMP: cannot allocate the device comparison table\n");
+    dev_cmp = NULL;
+    failed = 1;
+    return 0;
+  }
+  (void)hipMemset(dev_cmp, 0, sizeof(struct rocfuzz_cmp_table));
+  (void)hipMemset(dev_cmpseq, 0, ROCFUZZ_CMP_THREADS * sizeof(uint32_t));
+  return 1;
 }
 
 /* Allocates the buffers on first use and points every newly registered unit
@@ -106,6 +149,13 @@ static void bind_pending_tus(void) {
         hipMemcpyToSymbol(tus[n_bound].prev_ptr_symbol, &dev_prev, sizeof(dev_prev)) !=
             hipSuccess)
       fprintf(stderr, "ROCFUZZ_COV: cannot bind translation unit %d; it records no coverage\n",
+              n_bound);
+    if (tus[n_bound].cmp_ptr_symbol && alloc_cmp_buffers() &&
+        (hipMemcpyToSymbol(tus[n_bound].cmp_ptr_symbol, &dev_cmp, sizeof(dev_cmp)) !=
+             hipSuccess ||
+         hipMemcpyToSymbol(tus[n_bound].cmpseq_ptr_symbol, &dev_cmpseq, sizeof(dev_cmpseq)) !=
+             hipSuccess))
+      fprintf(stderr, "ROCFUZZ_CMP: cannot bind translation unit %d; it records no comparisons\n",
               n_bound);
   }
 }
@@ -270,10 +320,115 @@ static void merge_device_coverage(void) {
   memcpy(__afl_area_ptr, merged_cov, MAP_SIZE);
 }
 
+/* Orders a site's entries by the earliest (thread, comparison number). */
+static int cmp_entry_order(const void *a, const void *b) {
+  const struct rocfuzz_cmp_entry *x = *(const struct rocfuzz_cmp_entry *const *)a;
+  const struct rocfuzz_cmp_entry *y = *(const struct rocfuzz_cmp_entry *const *)b;
+  if (x->site != y->site) return x->site < y->site ? -1 : 1;
+  const unsigned long long kx = ~x->first, ky = ~y->first;
+  return kx < ky ? -1 : kx > ky;
+}
+
+/* Copies the device comparison table into AFL's CmpLog map: for each site,
+   the CMP_MAP_H entries from the earliest threads, written the way
+   afl-compiler-rt's cmplog_reserve does (afl-compiler-rt.o.c:3432-3462).
+   occurrence identifies the (thread, comparison number) that produced the
+   entry, so afl-fuzz pairs entries from the original and colorized runs by
+   who made the comparison rather than by arrival order. */
+static void merge_device_cmp(void) {
+  static struct rocfuzz_cmp_table *host_cmp;
+  static struct rocfuzz_cmp_entry **order;
+  static int warned_full;
+  if (!dev_cmp) return;
+  const char *v = getenv("TOOL_VERBOSE");
+  const int verbose = v && atoi(v);
+  struct cmp_map *const map = &__afl_cmp_map ? __afl_cmp_map : NULL;
+  if (!map && !verbose) return;
+
+  uint32_t head[2];
+  if (hipMemcpy(head, dev_cmp, sizeof(head), hipMemcpyDeviceToHost) != hipSuccess) {
+    fprintf(stderr, "ROCFUZZ_CMP: reading the comparison table failed\n");
+    return;
+  }
+  if (head[1] && !warned_full++)
+    fprintf(stderr, "ROCFUZZ_CMP: comparison table full (%u entries); entries past that "
+                    "may differ between runs\n", ROCFUZZ_CMP_ENTRIES);
+  if (verbose) printf("ROCFUZZ_CMP: entries %u%s\n", head[0], head[1] ? " (table full)" : "");
+  if (!head[0]) return;
+
+  if (!host_cmp) {
+    host_cmp = (struct rocfuzz_cmp_table *)malloc(sizeof(struct rocfuzz_cmp_table));
+    order = (struct rocfuzz_cmp_entry **)malloc(ROCFUZZ_CMP_ENTRIES * sizeof(*order));
+    if (!host_cmp || !order) {
+      fprintf(stderr, "ROCFUZZ_CMP: out of memory\n");
+      free(host_cmp);
+      free(order);
+      host_cmp = NULL;
+      order = NULL;
+      return;
+    }
+  }
+  if (hipMemcpy(host_cmp, dev_cmp, sizeof(struct rocfuzz_cmp_table), hipMemcpyDeviceToHost) !=
+      hipSuccess) {
+    fprintf(stderr, "ROCFUZZ_CMP: reading the comparison table failed\n");
+    return;
+  }
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < ROCFUZZ_CMP_ENTRIES; i++)
+    if (host_cmp->e[i].tag) order[n++] = &host_cmp->e[i];
+  qsort(order, n, sizeof(*order), cmp_entry_order);
+
+  for (uint32_t i = 0; i < n;) {
+    const unsigned long long site = order[i]->site;
+    uint32_t end = i;
+    while (end < n && order[end]->site == site) end++;
+    const uint32_t keep = end - i < CMP_MAP_H ? end - i : CMP_MAP_H;
+
+    for (uint32_t j = i; j < end && verbose; j++) {
+      const struct rocfuzz_cmp_entry *e = order[j];
+      const unsigned long long k = ~e->first;
+      printf("ROCFUZZ_CMP: site 0x%llx %s shape %u v0 0x%llx v1 0x%llx first_thread %llu "
+             "seq %llu hits %u%s\n", site, e->kind == ROCFUZZ_CMP_KIND_SWITCH ? "switch" : "cmp",
+             e->shape, e->v0, e->v1, k >> 32, k & 0xffffffffull, e->hits,
+             j - i < keep ? "" : " (dropped)");
+    }
+
+    if (map) {
+      const u8 attr = order[i]->kind == ROCFUZZ_CMP_KIND_SWITCH ? CMP_ATTR_ICMP_EQ : CMP_ATTR_NONE;
+      const u32 key = cmp_map_select(map, site);
+      struct cmp_header *header = key < CMP_MAP_W ? &map->headers[key] : NULL;
+      /* A host site already holds this key with another type or attribute. */
+      if (header && header->hits &&
+          (header->type != CMP_TYPE_INS || cmp_map_attribute(map, key) != attr))
+        header = NULL;
+      for (uint32_t j = i; header && j < i + keep && header->hits < CMP_MAP_H; j++) {
+        const struct rocfuzz_cmp_entry *e = order[j];
+        if (!header->hits) {
+          header->type = CMP_TYPE_INS;
+          header->shape = e->shape;
+          cmp_map_set_attribute(map, key, attr);
+        } else if (header->shape < e->shape) {
+          header->shape = e->shape;
+        }
+        struct cmp_operands *o = &map->log[key][header->hits++];
+        memset(o, 0, sizeof(*o));
+        o->v0 = e->v0;
+        o->v1 = e->v1;
+        o->occurrence = (u32)XXH64(&e->first, sizeof(e->first), HASH_CONST);
+      }
+    }
+    i = end;
+  }
+}
+
 /* Zero the device map and prev array. cuFuzz clears prev at the start of an
    iteration (reset_prev_cov_bb) and the map at the end; clearing both at the
    start also drops kernels that ran before the first iteration. */
 static void clear_device_state(void) {
+  if (dev_cmp) {
+    (void)hipMemset(dev_cmp, 0, sizeof(struct rocfuzz_cmp_table));
+    (void)hipMemset(dev_cmpseq, 0, ROCFUZZ_CMP_THREADS * sizeof(uint32_t));
+  }
   if (!dev_map) return;
   (void)hipMemset(dev_map, 0, MAP_SIZE * sizeof(uint32_t));
   (void)hipMemset(dev_prev, 0, ROCFUZZ_MAX_THREADS * sizeof(uint16_t));
@@ -324,6 +479,7 @@ hipError_t rocfuzz_launch_hook(const void *f, dim3 grid, dim3 block, void **args
           printf("ROCFUZZ_COV: notification(5678) - ending persistent loop iteration\n");
         (void)hipDeviceSynchronize();
         merge_device_coverage();
+        merge_device_cmp();
       }
     }
   }
@@ -383,7 +539,10 @@ extern "C" void __hipUnregisterFatBinary(void **modules) {
   static int done;
   if (!done) {
     done = 1;
-    if (!cov_persistent()) merge_device_coverage();  /* cufuzz_cov.cu:507 */
+    if (!cov_persistent()) {
+      merge_device_coverage();  /* cufuzz_cov.cu:507 */
+      merge_device_cmp();
+    }
     dump_bb_profile();
   }
   real_unregister(modules);

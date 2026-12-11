@@ -33,7 +33,8 @@
  * salt.
  *
  * Linking an executable adds librocfuzz_rt.so (first, so it precedes
- * libamdhip64 in symbol lookup), AFL's runtime and its dynamic list. Linking
+ * libamdhip64 in symbol lookup), AFL's runtime and its dynamic list, and
+ * exports __afl_cmp_map for librocfuzz_rt.so's CmpLog merge. Linking
  * a shared library adds only librocfuzz_rt.so; AFL's callbacks resolve from
  * the executable at load time, as with afl-cc (afl-cc.c:2509-2540). Partial
  * links (-r) get nothing.
@@ -42,6 +43,9 @@
  *   ROCFUZZ_PATH          rocFuzz checkout (default: compiled in by build.sh)
  *   ROCFUZZ_CC_DISABLE=1  run the real compiler unchanged
  *   ROCFUZZ_CC_HOST_ONLY=1  host coverage only (AFL's map, no device runtime)
+ *   ROCFUZZ_CC_CMPLOG=1   build the CmpLog binary for afl-fuzz -c: adds
+ *                         trace-cmp (host and device; host only with
+ *                         ROCFUZZ_CC_HOST_ONLY) and -DROCFUZZ_CMPLOG=1
  *   ROCFUZZ_CC_VERBOSE=1  print the final command line
  */
 
@@ -293,6 +297,7 @@ int main(int argc, char **argv) {
 
   const char *root = root_path();
   const int host_only = env_on("ROCFUZZ_CC_HOST_ONLY");
+  const int cmplog = env_on("ROCFUZZ_CC_CMPLOG");
   const int linking = !m.compile_only;
   const int link_exe = linking && !m.shared && !m.partial;
   const int link_shared = linking && m.shared && !m.partial;
@@ -314,11 +319,22 @@ int main(int argc, char **argv) {
     if (host_only) {
       if (m.hip) push(&out, "-Xarch_host");
       push(&out, "-fsanitize-coverage=trace-pc-guard");
+      if (cmplog) {
+        if (m.hip) push(&out, "-Xarch_host");
+        push(&out, "-fsanitize-coverage=trace-cmp");
+      }
     } else {
       push(&out, "-Xclang");
       push(&out, "-fsanitize-coverage-type=3");
       push(&out, "-Xclang");
       push(&out, "-fsanitize-coverage-trace-pc-guard");
+      if (cmplog) {
+        /* Host comparisons go to afl-compiler-rt's callbacks, device ones
+           to rocfuzz_dev_rt.h's. */
+        push(&out, "-Xclang");
+        push(&out, "-fsanitize-coverage-trace-cmp");
+        push(&out, "-DROCFUZZ_CMPLOG=1");
+      }
       /* See rocfuzz_dev_rt.h: keep the kernel inputs the callback reads. */
       push(&out, "-mllvm");
       push(&out, "-amdgpu-attributor-enable=0");
@@ -338,6 +354,7 @@ int main(int argc, char **argv) {
     push(&out, xasprintf("%s/afl-compiler-rt.o", afl_dir));
     push(&out, "-ldl");
     push(&out, xasprintf("-Wl,--dynamic-list=%s/dynamic_list.txt", afl_dir));
+    push(&out, "-Wl,--export-dynamic-symbol=__afl_cmp_map");
   }
 
   if (!compiling || host_only) exec_or_die(out.v, verbose);
